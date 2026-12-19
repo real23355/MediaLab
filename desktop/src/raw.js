@@ -16,7 +16,8 @@
   }
 
   function nameHints(name) {
-    const dimension = name.match(/(?:^|[_.\-\s])(\d{2,5})[xX×](\d{2,5})(?=$|[_.\-\s])/);
+    const dimension = name.match(/(?:^|[_.\-\s])(\d{2,5})[xX×](\d{2,5})(?=$|[_.\-\s])/)
+      ?? name.match(/(?:^|[_.\-\s])w(\d{2,5})[_.\-\s]+h(\d{2,5})(?=$|[_.\-\s])/i);
     const bitDepth = name.match(/(?:^|[_.\-\s])(8|10|12|14|16)(?:bit|b)(?=$|[_.\-\s])/i);
     const upper = name.toUpperCase();
     return {

@@ -2,7 +2,7 @@
 
 Tools for viewing and analyzing videos and images.
 
-当前仓库保存 **MediaLab V0.0.10** 的两套实现：
+当前仓库保存 **MediaLab V0.1.0** 的两套实现：
 
 - `web/`：本地优先的网页版本。
 - `desktop/`：Windows 免安装便携版源码，无需管理员权限。
@@ -35,11 +35,15 @@ pnpm dist
 
 安装依赖时会准备固定版本的 FFmpeg 9.0.2（下载后校验构建方 SHA-256）与 FFprobe 5.1.0。Windows 构建使用系统 curl.exe / tar.exe。生成的程序位于 `desktop/release/`，不要求管理员权限。
 
-单文件便携版：`release/MediaLab-Portable-0.0.10.exe`；完整可运行目录：`release/MediaLab-Windows/`，入口为 `MediaLab.exe`。也提供目录版 ZIP，解压后直接运行，启动最快。
+单文件便携版：`release/MediaLab-Portable-0.1.0.exe`；完整可运行目录：`release/MediaLab-Windows/`，入口为 `MediaLab.exe`。也提供目录版 ZIP，解压后直接运行，启动最快。
 
 便携 EXE 首次将运行组件释放到 `%LOCALAPPDATA%\MediaLab\runtime\<版本-内容指纹>`，后续启动复用。不安装服务、不需要管理员权限；这是程序运行组件缓存，不是用户媒体解析缓存。返回首页会取消解析、清除媒体会话与播放临时文件，同一文件再次打开重新解析；不会删除运行组件导致下次启动再次解压。
 
 ## 主要功能
+
+V0.1.0 的播放器按原比例居中，控件跟随画面。单路和 Compare 都可以复用最近定位的帧；缓存有内存上限，返回首页清空。Windows 优先免转码封装兼容码流，否则后台生成播放代理。大图 RAW/YUV 预览优先使用 WebGL 2，不支持时回退到 CPU。详见 [版本说明](RELEASE_NOTES_v0.1.0.md)。
+
+V0.1.0：两端共用 H.264/H.265 帧索引，以 Annex-B 访问单元统计编码大小，帧率缺失时标明估算。长码流按块读入，图表抽样时保留区间峰值。原始帧优先从最近安全关键帧解码，Compare 对齐和后台准备播放时保留帧选择。RAW 随时可重新设定尺寸和存储格式，图片渲染复用 Worker，批量导入保留成功文件并允许逐个重试。
 
 V0.0.10：RAW 自动识别失败时弹出手动参数输入框，不要求文件名包含尺寸；支持输入宽高、位深、存储方式和 Bayer 排列，校验大小并重试。说明与实测见 `RAW_MANUAL_INPUT_TEST_REPORT.md`。
 

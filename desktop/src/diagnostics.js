@@ -26,7 +26,7 @@ function attachFrameDetail(root,doc,onSelect){
   input.onchange=()=>{start=Number(input.value);draw();};range.oninput=()=>{start=Number(range.value);draw();};
   for(const b of el.querySelectorAll('[data-step]'))b.onclick=()=>{start+=Number(b.dataset.step)*span;draw();};
   for(const b of el.querySelectorAll('[data-zoom]'))b.onclick=()=>{span=Math.max(1,Math.min(frames.length,Math.round(span*Number(b.dataset.zoom))));draw();};
-  el.querySelector('[data-follow]').onclick=()=>{const video=root.querySelector("video")||$("#stream-video");start=Math.round(video.currentTime*doc.fps)-Math.floor(span/2);draw();};
+  el.querySelector('[data-follow]').onclick=()=>{start=(doc.selectedFrame||0)-Math.floor(span/2);draw();};
   c.onclick=e=>{const r=c.getBoundingClientRect();onSelect(Math.min(frames.length-1,start+Math.floor((e.clientX-r.left)/r.width*span)));};
   c.onwheel=e=>{e.preventDefault();if(e.ctrlKey)span=Math.max(1,Math.min(frames.length,Math.round(span*(e.deltaY>0?2:.5))));else start+=Math.sign(e.deltaY)*Math.max(1,Math.floor(span/5));draw();};
   el.ontoggle=draw;draw();
@@ -43,9 +43,20 @@ async function showOriginalFrame(doc,index){
   const jobId=`original-${epoch}-${token}`,status=window.desktop.onProgress(p=>{if(p.jobId===jobId){dialog.querySelector("progress").value=p.percent||0;dialog.querySelector(".original-message").textContent=`${p.phase} · ${Math.floor(p.percent||0)}%`;}});
   originalJob=jobId;
   try{
-    const frame=await window.desktop.extractFrame(doc.file.path,doc.kind,index,doc.analysis.width,doc.analysis.height,doc.analysis.pixelFormat,jobId);
+    let frame=originalFrames.get(doc,index);
+    if (frame) {
+      const stat = await window.desktop.fileInfo(doc.file.path);
+      if (stat.size !== doc.file.size || stat.modified !== doc.file.modified) throw Error("原文件已变化，请重新载入文件。");
+    } else {
+      const {png,...raw}=await window.desktop.extractFrame(doc.file.path,doc.kind,index,doc.analysis.width,doc.analysis.height,doc.analysis.pixelFormat,jobId);
+      if(token!==originalToken||epoch!==state.sessionToken)return;
+      frame={...raw,blob:new Blob([png],{type:"image/png"})};
+      originalFrames.set(doc,index,frame,frame.bytes.byteLength+frame.blob.size);
+    }
     if(token!==originalToken||epoch!==state.sessionToken)return;
-    const blob=new Blob([frame.png],{type:"image/png"});originalUrl=URL.createObjectURL(blob);
+    originalJob="";
+    dialog.querySelector("progress").value=100;
+    originalUrl=URL.createObjectURL(frame.blob);
     const image=dialog.querySelector("img"),stage=dialog.querySelector(".original-stage"),zoom=dialog.querySelector('.original-tools input');image.src=originalUrl;
     let scale=1;
     const apply=s=>{scale=Math.max(.1,Math.min(128,s));image.style.width=`${frame.width*scale}px`;image.style.height=`${frame.height*scale}px`;zoom.value=Math.round(scale*100);};

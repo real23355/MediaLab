@@ -86,9 +86,26 @@ app.whenReady().then(async () => {
   assert.ok(playback.times.every(t => Math.abs(t-playback.expected)<.06),JSON.stringify(playback));
   assert.ok(playback.after > playback.before,JSON.stringify(playback));
   assert.equal(playback.singleFrame,20);
+  const prepared = await run(`(async()=>{
+    const right=streamCompareDoc('right'),url=right.proxyUrl;
+    right.proxyUrl='';state.compareMode=true;renderStreamCompare();
+    const leftVideo=document.querySelector('#stream-compare [data-side="left"] video');
+    const rightVideo=document.querySelector('#stream-compare [data-side="right"] video');
+    await leftVideo.play();
+    seekCompareFrame('right',45,false);
+    const selectionWhilePreparing=document.querySelector('#stream-compare [data-side="right"] .chart-current').textContent;
+    const seeked=new Promise(resolve=>rightVideo.addEventListener('seeked',resolve,{once:true}));
+    right.proxyUrl=url;refreshComparePreview(right);
+    await Promise.race([seeked,new Promise(r=>setTimeout(r,3000))]);
+    return {selectionWhilePreparing,leftUnchanged:leftVideo===document.querySelector('#stream-compare [data-side="left"] video'),leftPlaying:!leftVideo.paused,rightPaused:rightVideo.paused,rightFrame:right.selectedFrame,rightTime:rightVideo.currentTime,rightExpected:previewTimeForFrame(right,45)};
+  })()`);
+  assert.match(prepared.selectionWhilePreparing,/^#45\b/);
+  assert.ok(prepared.leftUnchanged && prepared.leftPlaying && prepared.rightPaused,JSON.stringify(prepared));
+  assert.equal(prepared.rightFrame,45);
+  assert.ok(Math.abs(prepared.rightTime-prepared.rightExpected)<.01,JSON.stringify(prepared));
   await run('returnHome()');
   assert.equal(await run('document.querySelector("#stream-workspace").classList.contains("comparing")'),false);
-  const report = {docs,measurements,playback,errors};
+  const report = {docs,measurements,playback,prepared,errors};
   fs.writeFileSync(path.join(root,'artifacts','video-v007-report.json'),JSON.stringify(report,null,2));
   process.stdout.write(JSON.stringify(report,null,2)+'\n');
   app.quit();

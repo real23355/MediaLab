@@ -9,13 +9,14 @@
     />
     <title>MediaLab——视频码流与图像分析工具</title>
     <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./video-picture.css" />
   </head>
   <body>
     <header class="topbar">
       <button id="brand-home" class="brand brand-button">
         <span class="brand-mark"><i></i><i></i><i></i></span>
         <span>MediaLab——视频码流与图像分析工具</span>
-        <b>V0.0.10</b>
+        <b>V0.1.0</b>
       </button>
       <div class="topbar-actions">
         <button id="add-file" class="ghost hidden">＋ 追加文件</button>
@@ -119,16 +120,8 @@
             <div id="raw-workspace" class="hidden">
               <div class="workspace-grid">
                 <aside class="panel controls raw-controls">
-                  <div class="panel-title"><b>RAW</b><div><h2>RAW 参数</h2><p>自动识别后可以手动校正</p></div></div>
-                  <div class="pair">
-                    <label>宽度<input id="raw-width" type="number" min="1" /></label>
-                    <label>高度<input id="raw-height" type="number" min="1" /></label>
-                  </div>
-                  <div class="pair">
-                    <label>Bit Depth<select id="raw-bit-depth"><option>8</option><option selected>10</option><option>12</option><option>14</option><option>16</option></select></label>
-                    <label>Bayer<select id="raw-bayer"></select></label>
-                  </div>
-                  <label>Packing Format<select id="raw-packing"></select></label>
+                  <div class="panel-title"><b>RAW</b><div><h2>RAW 参数</h2></div></div>
+                  <button id="raw-reconfigure" class="raw-reconfigure" type="button">重新配置 RAW</button>
                   <label>显示模式<select id="raw-mode"><option value="rgb">Demosaic RGB</option><option value="gray">Grayscale RAW</option></select></label>
                   <label class="check-field"><input id="raw-auto-stretch" type="checkbox" checked />Auto Stretch（0.1%–99.9%）</label>
                   <div class="pair">
@@ -199,21 +192,20 @@
                 <div><strong>解码画面</strong><small id="proxy-status">正在准备播放器…</small></div>
                 <span id="play-badge" class="badge waiting">处理中</span>
               </div>
-              <div class="canvas-stage video-stage">
+              <div class="canvas-stage video-stage"><div class="video-picture">
                 <video id="stream-video" controls></video>
                 <div id="current-frame-badge" class="current-frame-badge">
                   <span>当前播放帧</span>
                   <strong>#0</strong>
                   <em>—</em>
                 </div>
-                <div id="video-placeholder" class="placeholder"><b>码流分析已完成</b><span>正在本地生成播放代理，不修改原文件</span></div>
-              </div>
+                <div id="video-placeholder" class="placeholder"><b>码流分析已完成</b><span>正在本地准备播放画面</span></div>
+              </div></div>
             </section>
             <details class="stream-info stream-details">
               <summary>码流信息</summary>
               <div class="inspector-popover panel">
               <dl id="stream-info"></dl>
-              <div class="ippp-note"><b>IPPP 结构</b><span>仅统计 I / P 帧</span></div>
               </div>
             </details>
           </div>
@@ -221,7 +213,7 @@
           <section class="panel frame-panel">
             <div class="section-head">
               <h2>逐帧编码大小 <small id="chart-current-frame"></small></h2>
-              <div class="legend"><span><i class="i-color"></i>I 帧</span><span><i class="p-color"></i>P 帧</span></div>
+              <div class="legend"><span><i class="i-color"></i>关键帧</span><span><i class="p-color"></i>其他帧</span></div>
             </div>
             <div class="chart-shell">
               <div id="y-axis" class="y-axis"></div>
@@ -253,6 +245,7 @@
     <script src="./raw.js"></script>
     <script src="./jobs.js"></script>
     <script src="./raw-config.js"></script>
+    <script src="./frame-stills.js"></script>
     <script src="./renderer.js"></script>
     <script src="./diagnostics.js"></script>
   </body>

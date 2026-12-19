@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import "../../desktop/src/video-picture.css";
 
 export const metadata: Metadata = {
   title: {

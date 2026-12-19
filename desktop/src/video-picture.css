@@ -1,0 +1,105 @@
+/* The stage absorbs the unused space; the actual player and its controls never do. */
+.canvas-stage:is(.video-stage, .stream-stage, .compare-video-stage) {
+  background: var(--panel);
+  container-type: size;
+}
+.video-picture {
+  --picture-ratio: 1.77777778;
+  width: min(100cqw, calc(100cqh * var(--picture-ratio)));
+  height: min(100cqh, calc(100cqw / var(--picture-ratio)));
+  flex: none;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: #17211f;
+  container: picture / inline-size;
+}
+.video-picture > :is(video, canvas) {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.video-picture .cached-picture { position: absolute; inset: 0; pointer-events: none; }
+.video-picture > :is(.placeholder, .empty-canvas) {
+  inset: 0;
+  justify-content: center;
+  padding: 12px;
+  background: #17211feb;
+  pointer-events: none;
+}
+.canvas-stage .video-picture .current-frame-badge {
+  border: 1px solid #ffffff60;
+  border-left: 3px solid var(--signal);
+  border-radius: 5px;
+  min-width: 0;
+  max-width: calc(100% - 12px);
+  padding: 4px 9px;
+  box-shadow: none;
+  background: #0b1311c9;
+}
+.video-picture .current-frame-badge span { display: none; }
+.canvas-stage .video-picture .current-frame-badge strong { font-size: 17px; }
+.video-picture .current-frame-badge em { white-space: nowrap; }
+.video-picture .playback {
+  position: absolute;
+  inset: auto 0 0;
+  border: 0;
+  background: linear-gradient(transparent, #0a100eac 45%, #0a100edd);
+  color: white;
+  padding: 20px 12px 8px;
+  gap: 6px;
+}
+.video-picture .playback :is(.timecode, .transport, .fps-control) { color: inherit; }
+.video-picture .playback .fps-control input { color: var(--ink); }
+.video-picture .playback .timeline { min-width: 20px; width: 0; }
+.video-picture .playback .transport:hover { background: #ffffff30; border-radius: 5px; }
+/* Native playback controls remain on the bottom edge. Put precise stepping
+   opposite the frame badge, and clear the image when the pointer leaves. */
+.video-compare-grid .video-picture .compare-transport {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: min(340px, calc(100% - 162px));
+  min-height: 0;
+  grid-template-columns: auto auto auto auto minmax(0, 1fr);
+  font: 11px monospace;
+  gap: 4px;
+  background: #0b1311cf;
+  border-radius: 6px;
+  color: white;
+  padding: 3px 6px;
+}
+.video-compare-grid .video-picture .compare-transport button {
+  background: transparent; border: 0; padding: 3px; min-height: 24px; min-width: 24px;
+}
+.video-compare-grid .video-picture .compare-transport button:hover { background: #ffffff36; }
+.video-picture .compare-transport input { min-width: 0; accent-color: var(--signal); }
+@media (hover: hover) {
+  .video-picture:not(:hover, :focus-within) .compare-transport { opacity: 0; }
+}
+@container picture (max-width: 430px) {
+  .canvas-stage .video-picture .current-frame-badge { padding: 3px 5px; top: 5px; left: 5px; gap: 4px; }
+  .canvas-stage .video-picture .current-frame-badge strong { font-size: 14px; }
+  .video-picture .playback { padding: 8px 5px 4px; gap: 2px; }
+  .video-picture .playback .transport { width: 22px; }
+  .video-picture .playback .play-button { width: 27px; height: 27px; }
+  .video-compare-grid .video-picture .compare-transport {
+    top: 5px; right: 5px; width: calc(100% - 118px);
+    grid-template-columns: auto auto auto minmax(0, 1fr);
+    padding: 1px 4px;
+  }
+  .video-picture .compare-transport span { display: none; }
+}
+@container picture (max-width: 275px) {
+  .video-picture .playback { flex-wrap: wrap; }
+  .video-picture .playback .timeline { flex: 1 0 100%; order: -1; }
+  .video-picture .current-frame-badge em { display: none; }
+  .video-compare-grid .video-picture .compare-transport { width: calc(100% - 72px); }
+}
+@container picture (max-width: 180px) {
+  .video-compare-grid .video-picture .compare-transport {
+    width: calc(100% - 10px); top: 35px; gap: 1px; grid-template-columns: auto auto auto;
+  }
+  .video-picture .compare-transport input { grid-column: 1 / -1; }
+}

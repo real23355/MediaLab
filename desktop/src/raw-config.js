@@ -4,15 +4,19 @@ function cancelRawConfig() {
   pendingRawConfig?.();
 }
 
-function requestRawConfig(file, seed, message = "") {
+function requestRawConfig(file, seed, message = "", reconfigure = false) {
   cancelRawConfig();
   return new Promise(resolve => {
     const dialog = document.createElement("dialog");
     dialog.className = "raw-config-dialog";
-    dialog.setAttribute("aria-label", "补充 RAW 图像参数");
+    const title = reconfigure ? "重新配置 RAW" : "补充 RAW 图像参数";
+    const description = reconfigure
+      ? "可同时修改宽高、位深和存储方式。尝试解析成功后才会应用新参数。"
+      : "暂时没能自动确定这张图的尺寸。输入宽度和高度后，就可以继续尝试解析，无需修改文件名。";
+    dialog.setAttribute("aria-label", title);
     dialog.innerHTML = `<form>
-      <h2>补充 RAW 图像参数</h2>
-      <p>暂时没能自动确定这张图的尺寸。输入宽度和高度后，就可以继续尝试解析，无需修改文件名。</p>
+      <h2>${title}</h2>
+      <p>${description}</p>
       <p class="raw-file-name"></p>
       <div class="raw-field-row">
         <label>宽度（像素）<input name="width" type="number" min="1" max="65535" step="1" required autofocus /></label>

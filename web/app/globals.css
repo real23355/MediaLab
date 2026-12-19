@@ -342,6 +342,15 @@ summary:focus-visible {
   padding-top: 42px;
 }
 
+.kind-picker.with-images { min-height: 0; padding-block: 12px; }
+.kind-picker.with-images .picker-copy { margin-bottom: 10px; }
+.kind-picker.with-images .picker-copy h2 { font-size: 18px; }
+.kind-picker.with-images .pending-list { margin-top: 10px; max-height: 21vh; overflow: auto; }
+.kind-picker.with-images + .image-workspace { height: calc(100dvh - 195px); }
+.pending-row .pending-error { color: #a8402d; overflow-wrap: anywhere; }
+.pending-row .remove-pending { padding: 4px 7px; white-space: nowrap; }
+.pending-controls { display: flex; align-items: center; gap: 6px; }
+
 .file-chip,
 .file-summary {
   align-items: center;
@@ -1338,7 +1347,7 @@ tbody tr.selected {
   border-radius: 13px;
   display: grid;
   gap: 13px;
-  grid-template-columns: 40px minmax(0, 1fr) 230px;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
   padding: 11px 13px;
 }
 
@@ -1626,6 +1635,16 @@ tbody tr.selected {
   white-space: nowrap;
 }
 
+.raw-reconfigure {
+  padding: 7px 10px;
+  border: 1px solid #ccd8d1;
+  border-radius: 7px;
+  background: #f0f6f2;
+  color: #264938;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.raw-reconfigure:hover { background: #e0eee5; }
 .raw-controls .check-field {
   align-items: center;
   display: flex;
@@ -2046,8 +2065,9 @@ tbody tr.selected td:first-child {
     grid-template-columns: 36px minmax(0, 1fr);
   }
 
-  .pending-row label {
+  .pending-controls {
     grid-column: 2;
+    flex-wrap: wrap;
   }
 
   .image-workspace {

@@ -1,7 +1,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const ts=require('../web/node_modules/typescript');
 const exportsWeb={};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname,'../web/lib/media.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports:exportsWeb,Uint8Array,Math,TextDecoder,Map});
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname,'../web/lib/media.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports:exportsWeb,require:id=>require(path.join(__dirname,'../web/lib',id)),Uint8Array,Math,TextDecoder,Map});
 const context={window:{},ImageData:class{constructor(w,h){this.width=w;this.height=h;this.data=new Uint8ClampedArray(w*h*4);}},Uint8Array,Math,TextDecoder};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../desktop/src/media.js'),'utf8'),context);
 test('Web and desktop color matrices/ranges match without changing samples',()=>{

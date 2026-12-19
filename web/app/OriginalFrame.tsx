@@ -1,8 +1,9 @@
 "use client";
 import {useState,useRef,useEffect} from "react";
 import {activity} from "../lib/image-jobs";
-import {keyFrameData} from "../lib/encoded";
-type Source={file:File;bytes:Uint8Array;fps:number;analysis:{codecString:string;frames:{start:number;end:number;key:boolean}[]}};
+import {seekVideoFrame} from "../lib/encoded";
+import type {StreamAnalysis} from "../lib/media";
+type Source={file:File;fps:number;analysis:StreamAnalysis};
 export function OriginalFrameButton({doc,index,onPause,getSnapshot}:{doc:Source;index:number;onPause:()=>void;getSnapshot?:()=>VideoFrame|null}){
   const [open,setOpen]=useState(false);
   const snapshot=useRef<VideoFrame|null>(null);
@@ -15,28 +16,27 @@ function OriginalFrame({doc,index,close,snapshot}:{doc:Source;index:number;close
   const [scale,setScale]=useState(1),[message,setMessage]=useState("准备解码"),[pixel,setPixel]=useState("");
   const [percent,setPercent]=useState(0);
   useEffect(()=>{
-    dialog.current?.showModal();let active=true;const status=activity(`${doc.file.name} · 原始帧 #${index}`);let decoder:VideoDecoder|undefined;
+    dialog.current?.showModal();
+    const job = new AbortController();
+    const status = activity(`${doc.file.name} · 原始帧 #${index}`);
     const run=async()=>{
       if(typeof VideoDecoder==="undefined")throw Error("浏览器不支持 WebCodecs，请使用 EXE");
-      let first=-1;for(let i=index;i>=0;i--)if(doc.analysis.frames[i]?.key){first=i;break;}if(first<0)throw Error("缺少前置关键帧，不能可靠解码此帧");
-      let selected:VideoFrame|undefined=snapshot?.clone();
-      decoder=new VideoDecoder({output:f=>{if(Math.round(f.timestamp*doc.fps/1e6)===index){selected?.close();selected=f;}else f.close();},error:e=>{if(active)setMessage(e.message);}});
+      const frame = snapshot?.clone() ?? await seekVideoFrame(doc, index, job.signal, (progress, phase) => {
+        status.update(progress, phase);
+        setPercent(progress);
+        setMessage(`${phase} · ${Math.floor(progress)}%`);
+      });
       try{
-        if(!selected){decoder.configure({codec:doc.analysis.codecString,optimizeForLatency:true});
-        for(let i=first;i<=index;i++){
-          if(!active)return;const f=doc.analysis.frames[i],bytes=doc.bytes.subarray(f.start,f.end);decoder.decode(new EncodedVideoChunk({type:f.key?"key":"delta",timestamp:Math.round(i*1e6/doc.fps),duration:Math.round(1e6/doc.fps),data:i===first?keyFrameData(doc.bytes.subarray(0,f.start),bytes,doc.analysis.codecString):bytes}));
-          while(decoder.decodeQueueSize>4&&active)await new Promise(r=>setTimeout(r,2));
-          if((i-first)%32===0){while(decoder.decodeQueueSize>32&&active)await new Promise(r=>setTimeout(r,2));await new Promise(r=>setTimeout(r,0));const p=(i-first)/Math.max(1,index-first+1)*95;status.update(p,"解码原始帧");setPercent(p);setMessage(`解码原始帧 · ${Math.floor(p)}%`);}
-        }
-        await decoder.flush();}if(!active)return;if(!selected)throw Error("该帧未成功解码");
-        const frame=selected as VideoFrame,c=canvas.current!;c.width=frame.displayWidth;c.height=frame.displayHeight;c.getContext("2d")!.drawImage(frame,0,0);
+        job.signal.throwIfAborted();
+        const c=canvas.current!;c.width=frame.displayWidth;c.height=frame.displayHeight;c.getContext("2d")!.drawImage(frame,0,0);
         try{const bytes=new Uint8Array(frame.allocationSize());const layout=await frame.copyTo(bytes);raw.current={bytes,layout,format:frame.format,width:frame.codedWidth,height:frame.codedHeight};}catch{}
+        job.signal.throwIfAborted();
         status.update(100,"完成");setPercent(100);setMessage(`完成 · 100% · ${raw.current?.format||"浏览器未暴露原始 Plane"} · 原码流解码，PNG 保存 RGB 预览`);
         const s=stage.current!;setScale(Math.min(s.clientWidth/c.width,s.clientHeight/c.height));
-      }finally{selected?.close();}
+      }finally{frame.close();}
     };
-    run().catch(e=>{if(active)setMessage(`浏览器未能独立解码此帧；可正常播放到该帧后查看，或使用 Windows 版。${e.message}`);}).finally(()=>{try{decoder?.close();}catch{}status.end();});
-    return()=>{active=false;try{decoder?.close();}catch{}status.end();};
+    run().catch(e=>{if(!job.signal.aborted)setMessage(`无法独立解码此帧。${e.message}`);}).finally(status.end);
+    return()=>{job.abort();status.end();};
   },[doc,index,snapshot]);
   const fit=()=>{const s=stage.current,c=canvas.current;if(s&&c)setScale(Math.min(s.clientWidth/c.width,s.clientHeight/c.height));};
   useEffect(()=>{if(dialog.current){let p=dialog.current.querySelector('progress');if(!p){p=document.createElement('progress');p.max=100;dialog.current.querySelector('p')?.before(p);}p.value=percent;}},[percent]);

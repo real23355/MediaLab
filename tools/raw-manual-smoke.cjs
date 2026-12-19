@@ -11,7 +11,7 @@ app.whenReady().then(async()=>{
  async function wait(expr){for(let i=0;i<300;i++){if(await run(expr))return;await delay(50);}throw Error('Timeout: '+expr);}
  async function start(file){await run(`(async()=>{await receiveInfos([await window.desktop.fileInfo(${JSON.stringify(file)})]);window.__rawParse=parsePendingFiles();})()`);await wait("!!document.querySelector('.raw-config-dialog[open]')");}
  const results=[];
- for(const file of [input,unnamed]){
+ for(const file of [unnamed]){
   await start(file);
   assert.equal(await run("document.querySelector('.raw-config-dialog input[name=width]').value"),'');
   await run("(()=>{const f=document.querySelector('.raw-config-dialog form');f.elements.width.value='5320';f.elements.height.value='3000';f.elements.bitDepth.value='12';f.requestSubmit();})()");
@@ -22,6 +22,11 @@ app.whenReady().then(async()=>{
   assert.deepEqual(doc,{width:5320,height:3032,bitDepth:12,values:16130240,min:212,max:4095,canvas:5320});results.push({file,...doc});
   await run('returnHome();resetSessionPromise;');
  }
+ await run(`(async()=>{await receiveInfos([await window.desktop.fileInfo(${JSON.stringify(input)})]);await parsePendingFiles();})()`);
+ assert.equal(await run("state.docs[0].config.width"),5320);
+ assert.equal(await run("state.docs[0].config.height"),3032);
+ assert.equal(await run("!!document.querySelector('.raw-config-dialog')"),false);
+ await run('returnHome();resetSessionPromise;');
  await start(unnamed);await run("document.querySelector('.raw-config-dialog [data-cancel]').click();window.__rawParse;");
  assert.equal(await run('state.pending.length'),1);assert.equal(await run("document.querySelector('#parse-files').disabled"),false);
  await run("window.__rawParse=parsePendingFiles();void 0;");await wait("!!document.querySelector('.raw-config-dialog[open]')");
@@ -31,5 +36,14 @@ app.whenReady().then(async()=>{
  const auto=path.join(root,'artifacts/compare-fixtures/auto_64x64_RGGB_12bit.raw');fs.writeFileSync(auto,Buffer.alloc(64*64*2));
  await run(`(async()=>{await receiveInfos([await window.desktop.fileInfo(${JSON.stringify(auto)})]);await parsePendingFiles();})()`);
  assert.equal(await run('state.docs[0].config.width'),64);assert.equal(await run("!!document.querySelector('.raw-config-dialog')"),false);
- console.log(JSON.stringify({results,cancelKeepsFile:true,returnHomeCancels:true,autoStillWorks:true},null,2));app.quit();
+ await run("document.querySelector('#raw-reconfigure').click()");
+ await wait("!!document.querySelector('.raw-config-dialog[open]')");
+ assert.equal(await run("document.querySelector('.raw-config-dialog input[name=width]').value"),'64');
+ await run("(()=>{const f=document.querySelector('.raw-config-dialog form');f.elements.width.value='128';f.elements.height.value='32';f.requestSubmit();})()");
+ await wait("state.docs[0].config.width === 128 && state.docs[0].config.height === 32 && document.querySelector('#raw-canvas').width === 128");
+ await run("document.querySelector('#raw-reconfigure').click()");
+ await wait("!!document.querySelector('.raw-config-dialog[open]')");
+ await run("document.querySelector('.raw-config-dialog input[name=width]').value='256';document.querySelector('.raw-config-dialog [data-cancel]').click()");
+ assert.equal(await run("state.docs[0].config.width"),128);
+ console.log(JSON.stringify({results,cancelKeepsFile:true,returnHomeCancels:true,namedHintWorks:true,autoStillWorks:true,atomicReconfigure:true},null,2));app.quit();
 }).catch(e=>{console.error(e);app.exit(1);});

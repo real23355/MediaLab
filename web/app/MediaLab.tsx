@@ -17,28 +17,16 @@ import {
   YUV_FORMATS,
 } from "../lib/media";
 import { decodeHeicWithWebCodecs } from "../lib/heic";
-import { imageJob, cancelImageJobs, activity } from "../lib/image-jobs";
+import { renderGpuPreview, releaseGpuPreview } from "../../desktop/src/gpu-preview.mjs";
+import { imageJob, renderImageJob, cancelImageRender, cancelImageJobs, activity } from "../lib/image-jobs";
 import { ActivityProgress,YuvColorControls,DetailFrameChart } from "./AnalysisControls";
 import {OriginalFrameButton} from "./OriginalFrame";
-import {keyFrameData} from "../lib/encoded";
-import {useRawImport} from "./RawConfigDialog";
-import {
-  BAYER_PATTERNS,
-  RAW_PACKINGS,
-  bayerChannel,
-  bytesForRawFrame,
-  decodeRaw,
-  detectRaw,
-  rawLevels,
-  renderRawPreview,
-  type BayerPattern,
-  type RawConfig,
-  type RawLevels,
-  type RawPacking,
-  type RawViewMode,
-} from "../lib/raw";
+import {cachedVideoFrame, clearVideoCache, fpsSourceLabel, playVideoFrames, rememberVideoFrame, seekVideoFrame, videoIndexAt} from "../lib/encoded";
+import {RawConfigCancelled, useRawImport} from "./RawConfigDialog";
+import { RAW_PACKINGS, bayerChannel, type RawConfig, type RawLevels, type RawViewMode } from "../lib/raw";
 import {
   type ChangeEvent,
+  type CSSProperties,
   type DragEvent,
   type PointerEvent,
   type ReactNode,
@@ -63,7 +51,7 @@ declare global {
   }
 }
 
-const VERSION = "V0.0.10";
+const VERSION = "V0.1.0";
 const PAGE_SIZE = 100;
 const IMAGE_LIMIT = 10;
 const TOTAL_FILE_LIMIT = Math.floor(4.2 * 1024 * 1024 * 1024);
@@ -88,6 +76,7 @@ type PendingItem = {
   id: string;
   file: File;
   kind: MediaKind;
+  importError?: string;
 };
 
 type YuvDocument = {
@@ -128,13 +117,27 @@ type RawDocument = {
 
 type ImageDocument = YuvDocument | RawDocument | HeicDocument;
 
+async function paintImagePreview(
+  lane: string, canvas: HTMLCanvasElement, doc: RawDocument | YuvDocument, current: () => boolean,
+) {
+  const task = doc.kind === "yuv"
+    ? {action: "render-yuv", ...doc, mode: doc.displayMode}
+    : {action: "render-raw", ...doc};
+  if (renderGpuPreview(canvas, task)) return;
+  const image = await renderImageJob<ImageData>(lane, task, doc.file.name);
+  if (!current()) return;
+  if (canvas.width !== image.width) canvas.width = image.width;
+  if (canvas.height !== image.height) canvas.height = image.height;
+  canvas.getContext("2d", {alpha: false})?.putImageData(image, 0, 0);
+}
+
 type StreamDocument = {
   id: string;
   kind: "h264" | "h265";
   file: File;
-  bytes: Uint8Array;
   analysis: StreamAnalysis;
   fps: number;
+  fpsSource: string;
 };
 
 type ViewSyncState = {
@@ -147,7 +150,7 @@ type ViewSyncState = {
 };
 
 type CompareStreamHandle = {
-  play: (seconds?: number) => void;
+  play: (seconds?: number, clockFps?: number) => void;
   pause: () => void;
   seekTime: (seconds: number) => void;
   step: (delta: number) => void;
@@ -157,6 +160,10 @@ type CompareStreamHandle = {
 };
 
 const isVideoKind = (kind: MediaKind) => kind === "h264" || kind === "h265";
+
+function pictureStyle({width, height}: StreamAnalysis): CSSProperties {
+  return { "--picture-ratio": width && height ? width / height : 16 / 9 } as CSSProperties;
+}
 
 function uid(file: File, index = 0) {
   return `${file.name}-${file.size}-${file.lastModified}-${index}`;
@@ -185,7 +192,7 @@ function loadImageSize(url: string) {
       width: image.naturalWidth,
       height: image.naturalHeight,
     });
-    image.onerror = () => reject(new Error("转换后的 HEIC 图像无法读取"));
+    image.onerror = () => reject(new Error("无法显示这张图片，请确认文件完整且格式正确。"));
     image.src = url;
   });
 }
@@ -204,17 +211,79 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
   }
 }
 
+async function importImage(item: PendingItem, parseRaw: ReturnType<typeof useRawImport>["parseRaw"]): Promise<ImageDocument> {
+  const {file, id, kind} = item;
+  if (!file.size) throw new Error("文件为空");
+  if (kind === "yuv") {
+    const {bytes, candidates} = await imageJob<{bytes: Uint8Array; candidates: YuvCandidate[]}>({action: "parse-yuv", file}, file.name);
+    const fallbackBytes = bytesForYuvFrame(1920, 1080, "I420");
+    const config = candidates[0] ?? {
+      width: 1920,
+      height: 1080,
+      format: "I420" as const,
+      frameBytes: fallbackBytes,
+      frameCount: Math.max(1, Math.floor(bytes.byteLength / fallbackBytes)),
+      dataOffset: 0,
+      score: 0,
+      reason: "手动配置",
+    };
+    return {id, kind, file, bytes, candidates, config, frame: 0, fps: 25, displayMode: "rgb", pixelValues: "auto"};
+  }
+  if (kind === "raw") {
+    if (file.size > 256 * 1024 * 1024) throw new Error("RAW 文件超过 256 MB");
+    const raw = await parseRaw(file);
+    return {id, kind, file, ...raw, mode: "rgb", autoStretch: true, blackLevel: 0, gain: 1};
+  }
+  if (kind !== "heic" && kind !== "image") throw new Error("请选择图像解析方式");
+  let blob: Blob = file;
+  let decodedSize: {width: number; height: number} | undefined;
+  const status = activity(file.name);
+  try {
+    if (kind === "heic") {
+      status.update(0, "读取 HEIC");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      status.update(35, "解码 HEIC");
+      try {
+        const decoded = await withTimeout(decodeHeicWithWebCodecs(bytes), 15_000, "浏览器 H.265 解码超时");
+        blob = decoded.blob;
+        decodedSize = decoded;
+      } catch (error) {
+        if (!window.heic2any) throw error;
+        const converted = await withTimeout(
+          window.heic2any({blob: file, toType: "image/png"}),
+          20_000,
+          "HEIC 解码超过 20 秒，已停止等待。建议使用 Windows 便携版解析该文件。",
+        );
+        blob = Array.isArray(converted) ? converted[0] : converted;
+      }
+    }
+    status.update(90, "读取图像尺寸");
+    const url = URL.createObjectURL(blob);
+    try {
+      return {id, kind, file, url, ...(decodedSize ?? await loadImageSize(url))};
+    } catch (error) {
+      URL.revokeObjectURL(url);
+      throw error;
+    }
+  } finally {
+    status.end();
+  }
+}
+
 export default function MediaLab() {
-  const {parseRaw,cancelRawPrompt,rawPrompt}=useRawImport();
+  const {parseRaw,requestRawConfig,cancelRawPrompt,rawPrompt}=useRawImport();
+  const rawConfigurationTasks = useRef(new Set<string>());
   const fileInput = useRef<HTMLInputElement>(null);
   const yuvCanvas = useRef<HTMLCanvasElement>(null);
+  const yuvRendering = useRef(false);
   const rawCanvas = useRef<HTMLCanvasElement>(null);
   const streamCanvas = useRef<HTMLCanvasElement>(null);
-  const decoder = useRef<VideoDecoder | null>(null);
-  const playbackTimer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const decodeRun = useRef(0);
+  const videoJob = useRef<AbortController | null>(null);
+  const pendingSeek = useRef<number | null>(null);
   const nativeFrame=useRef<VideoFrame|null>(null);
   const parseEpoch = useRef(0);
+  const imageUrls = useRef(new Set<string>());
+  const parsingFiles = useRef(false);
   const cancelParse = useRef<(() => void) | null>(null);
   const [parseProgress, setParseProgress] = useState<{ name: string; phase: string; percent: number } | null>(null);
 
@@ -232,7 +301,6 @@ export default function MediaLab() {
   const [frameOffset,setFrameOffset]=useState(0);
   const [viewSyncState, setViewSyncState] = useState<ViewSyncState | null>(null);
   const [streamFile, setStreamFile] = useState<File | null>(null);
-  const [streamBytes, setStreamBytes] = useState<Uint8Array | null>(null);
   const [stream, setStream] = useState<StreamAnalysis | null>(null);
   const [streamFrame, setStreamFrame] = useState(0);
   const [streamPlaying, setStreamPlaying] = useState(false);
@@ -280,34 +348,31 @@ export default function MediaLab() {
   }, [compareMode, syncPlayback, workspaceKind,alignment,frameOffset,leftStream,rightStream]);
 
   const stopStreamPlayback = useCallback(() => {
-    if (playbackTimer.current) clearInterval(playbackTimer.current);
-    playbackTimer.current = null;
-    decodeRun.current += 1;
-    try {
-      decoder.current?.close();
-    } catch {
-      // Decoder may already be closed after an error.
-    }
-    decoder.current = null;
+    videoJob.current?.abort();
+    videoJob.current = null;
+    pendingSeek.current = null;
     setStreamPlaying(false);
   }, []);
 
   const activateStream = useCallback((doc: StreamDocument) => {
+    if (doc.file === streamFile) return;
     nativeFrame.current?.close();nativeFrame.current=null;
     stopStreamPlayback();
+    setDecoderSupport("checking");
     setActiveStreamId(doc.id);
     setStreamFile(doc.file);
-    setStreamBytes(doc.bytes);
     setStream(doc.analysis);
     setStreamFps(doc.fps);
-    setStreamFrame(0);
-    setTablePage(0);
-  }, [stopStreamPlayback]);
+    const first = doc.analysis.keyframeIndices[0] ?? 0;
+    setStreamFrame(first);
+    setTablePage(Math.floor(first / PAGE_SIZE));
+  }, [stopStreamPlayback, streamFile]);
 
   const returnHome = useCallback(() => {
     cancelRawPrompt();
     nativeFrame.current?.close();nativeFrame.current=null;
     cancelImageJobs();
+    releaseGpuPreview();
     parseEpoch.current += 1;
     cancelParse.current?.();
     cancelParse.current = null;
@@ -317,9 +382,10 @@ export default function MediaLab() {
     setSyncPlayback(true);
     setAlignment("time");setFrameOffset(0);
     stopStreamPlayback();
-    imageDocs.forEach((doc) => {
-      if (doc.kind === "heic" || doc.kind === "image") URL.revokeObjectURL(doc.url);
-    });
+    clearVideoCache();
+    parsingFiles.current = false;
+    for (const url of imageUrls.current) URL.revokeObjectURL(url);
+    imageUrls.current.clear();
     setPendingItems([]);
     setImageDocs([]);
     setActiveDocId("");
@@ -330,14 +396,18 @@ export default function MediaLab() {
     setRightId("");
     setViewSyncState(null);
     setStreamFile(null);
-    setStreamBytes(null);
     setStream(null);
     setStreamFrame(0);
     setTablePage(0);
     setError("");
-  }, [imageDocs, stopStreamPlayback,cancelRawPrompt]);
+  }, [stopStreamPlayback,cancelRawPrompt]);
 
-  useEffect(() => () => stopStreamPlayback(), [stopStreamPlayback]);
+  useEffect(() => () => {
+    stopStreamPlayback();
+    nativeFrame.current?.close();
+    nativeFrame.current = null;
+    clearVideoCache();
+  }, [stopStreamPlayback]);
 
   const receiveFiles = (incoming: File[]) => {
     if (!incoming.length) return;
@@ -347,8 +417,9 @@ export default function MediaLab() {
       setError("请不要同时拖入图片与视频；请先建立一种媒体类型的工作区。");
       return;
     }
-    if (workspaceKind && workspaceKind !== incomingMajor) {
-      setError(workspaceKind === "image"
+    const receivingKind = workspaceKind ?? (pendingItems.length ? (isVideoKind(pendingItems[0].kind) ? "video" : "image") : null);
+    if (receivingKind && receivingKind !== incomingMajor) {
+      setError(receivingKind === "image"
         ? "当前工作区为图片对比模式，只能添加图片类文件"
         : "当前工作区为视频对比模式，只能添加 H.264/H.265 视频文件");
       return;
@@ -399,7 +470,7 @@ export default function MediaLab() {
   };
 
   const parsePending = async () => {
-    if (!pendingItems.length) return;
+    if (parsingFiles.current || !pendingItems.length) return;
     const streamItems = pendingItems.filter(
       (item) => item.kind === "h264" || item.kind === "h265",
     );
@@ -419,18 +490,18 @@ export default function MediaLab() {
       return;
     }
 
+    parsingFiles.current = true;
     setBusy(true);
     setError("");
     const epoch = parseEpoch.current;
     const checkEpoch = () => { if (epoch !== parseEpoch.current) throw new Error("解析已取消"); };
-    const newUrls: string[] = [];
     try {
       if (streamItems.length) {
         const docs: StreamDocument[] = [];
         for (const [index, item] of streamItems.entries()) {
           checkEpoch();
           setParseProgress({ name: item.file.name, phase: "读取文件", percent: index / streamItems.length * 100 });
-          const { bytes: data, analysis } = await new Promise<{ bytes: Uint8Array; analysis: StreamAnalysis }>((resolve, reject) => {
+          const { analysis } = await new Promise<{ analysis: StreamAnalysis }>((resolve, reject) => {
             const worker = new Worker(new URL("../lib/stream-worker.ts", import.meta.url), { type: "module" });
             const cleanup = () => { worker.terminate(); cancelParse.current = null; };
             cancelParse.current = () => { cleanup(); reject(new Error("解析已取消")); };
@@ -448,9 +519,9 @@ export default function MediaLab() {
             id: item.id,
             kind: item.kind as "h264" | "h265",
             file: item.file,
-            bytes: data,
             analysis,
-            fps: 25,
+            fps: analysis.fps ?? 25,
+            fpsSource: analysis.frameRateSource ?? "assumed",
           });
           setStreamDocs(current=>[...current,docs[docs.length-1]]);
           if(index===0)activateStream(docs[0]);
@@ -461,115 +532,42 @@ export default function MediaLab() {
         return;
       }
 
-      const docs: ImageDocument[] = [];
-      for (const item of pendingItems) {
+      let committed = 0;
+      for (const [index, item] of pendingItems.entries()) {
         checkEpoch();
-        if (item.kind === "yuv") {
-          const {bytes:data,candidates} = await imageJob<{bytes:Uint8Array;candidates:YuvCandidate[]}>({action:"parse-yuv",file:item.file},item.file.name);
-          const fallbackBytes = bytesForYuvFrame(1920, 1080, "I420");
-          const config = candidates[0] ?? {
-            width: 1920,
-            height: 1080,
-            format: "I420" as const,
-            frameBytes: fallbackBytes,
-            frameCount: Math.max(1, Math.floor(data.byteLength / fallbackBytes)),
-            dataOffset: 0,
-            score: 0,
-            reason: "手动配置",
-          };
-          docs.push({
-            id: item.id,
-            kind: "yuv",
-            file: item.file,
-            bytes: data,
-            candidates,
-            config,
-            frame: 0,
-            fps: 25,
-            displayMode: "rgb",
-            pixelValues: "auto",
-          });
-        } else if (item.kind === "raw") {
-          if (!item.file.size) throw new Error(`${item.file.name} 是空文件。`);
-          if (item.file.size > 256 * 1024 * 1024) {
-            throw new Error(`${item.file.name} 超过 256 MB，当前浏览器版本拒绝一次性解码。`);
-          }
-          const {bytes:data,config,values,levels} = await parseRaw(item.file);
-          docs.push({
-            id: item.id,
-            kind: "raw",
-            file: item.file,
-            bytes: data,
-            values,
-            config,
-            levels,
-            mode: "rgb",
-            autoStretch: true,
-            blackLevel: 0,
-            gain: 1,
-          });
-        } else if (item.kind === "heic") {
-          const heicStatus=activity(item.file.name);
-          try {
-          heicStatus.update(0,"读取 HEIC");
-          const bytes = new Uint8Array(await item.file.arrayBuffer());
-          heicStatus.update(35,"解码 HEIC");
-          let blob: Blob;
-          let decodedSize: { width: number; height: number } | undefined;
-          try {
-            const decoded = await withTimeout(
-              decodeHeicWithWebCodecs(bytes),
-              15_000,
-              "浏览器 H.265 解码超时",
-            );
-            blob = decoded.blob;
-            decodedSize = decoded;
-          } catch (nativeError) {
-            if (!window.heic2any) {
-              throw nativeError instanceof Error
-                ? nativeError
-                : new Error("当前浏览器无法解码此 HEIC 文件");
-            }
-            const converted = await withTimeout(
-              window.heic2any({
-                blob: item.file,
-                toType: "image/png",
-              }),
-              20_000,
-              "HEIC 解码超过 20 秒，已停止等待。建议使用 Windows 便携版解析该文件。",
-            );
-            blob = Array.isArray(converted) ? converted[0] : converted;
-          }
-          const url = URL.createObjectURL(blob);
-          heicStatus.update(90,"读取解码图像");
-          newUrls.push(url);
-          const size = decodedSize ?? await loadImageSize(url);
-          docs.push({
-            id: item.id,
-            kind: "heic",
-            file: item.file,
-            url,
-            ...size,
-          });
-          }finally{heicStatus.end();}
-        } else {
-          const url = URL.createObjectURL(item.file);
-          newUrls.push(url);
-          const size = await loadImageSize(url);
-          docs.push({ id: item.id, kind: "image", file: item.file, url, ...size });
+        setParseProgress({name: `${index + 1}/${pendingItems.length} · ${item.file.name}`, phase: "正在解析图片", percent: index / pendingItems.length * 100});
+        setPendingItems(items => items.map(entry => entry.id === item.id ? {...entry, importError: undefined} : entry));
+        let doc: ImageDocument;
+        try {
+          doc = await importImage(item, parseRaw);
+        } catch (error) {
+          if (epoch !== parseEpoch.current) return;
+          const message = error instanceof RawConfigCancelled
+            ? "已跳过 RAW 参数输入，可再次尝试。"
+            : `未能打开：${error instanceof Error ? error.message : "文件解析失败"}`;
+          setPendingItems(items => items.map(entry => entry.id === item.id ? {...entry, importError: message} : entry));
+          continue;
         }
+        if (epoch !== parseEpoch.current) {
+          if ("url" in doc) URL.revokeObjectURL(doc.url);
+          return;
+        }
+        if ("url" in doc) imageUrls.current.add(doc.url);
+        setImageDocs(current => [...current, doc]);
+        setActiveDocId(current => current || doc.id);
+        setPendingItems(items => items.filter(entry => entry.id !== item.id));
+        committed++;
       }
-      checkEpoch();
-      setImageDocs((current) => [...current, ...docs]);
-      setActiveDocId(docs[0]?.id ?? "");
-      setLeftId((value) => value || imageDocs[0]?.id || docs[0]?.id || "");
-      setRightId((value) => value || imageDocs[1]?.id || docs[1]?.id || docs[0]?.id || "");
-      setPendingItems([]);
+      const unsuccessful = pendingItems.length - committed;
+      if (unsuccessful) setError(`已打开 ${committed} 张图片，另有 ${unsuccessful} 张待处理。可在列表中查看原因、重试或移除。`);
     } catch (caught) {
-      newUrls.forEach(url => URL.revokeObjectURL(url));
       if (epoch === parseEpoch.current) setError(caught instanceof Error ? caught.message : "文件解析失败");
     } finally {
-      if (epoch === parseEpoch.current) { setBusy(false); setParseProgress(null); }
+      if (epoch === parseEpoch.current) {
+        parsingFiles.current = false;
+        setBusy(false);
+        setParseProgress(null);
+      }
     }
   };
 
@@ -594,32 +592,22 @@ export default function MediaLab() {
   useEffect(() => {
     if (!activeDoc || activeDoc.kind !== "yuv" || !yuvCanvas.current) return;
     const canvas = yuvCanvas.current;
-    const size = yuvDisplaySize(
-      activeDoc.config.width,
-      activeDoc.config.height,
-      activeDoc.config.format,
-      activeDoc.displayMode,
-    );
-    canvas.width = size.width;
-    canvas.height = size.height;
+    yuvRendering.current = true;
     let active=true;
-    imageJob<ImageData>({action:"render-yuv",...activeDoc,mode:activeDoc.displayMode},activeDoc.file.name)
-      .then(image=>{if(active)canvas.getContext("2d",{alpha:false})?.putImageData(image,0,0);})
-      .catch(e=>{if(active)setError(e.message);});
-    return ()=>{active=false;};
-  }, [activeDoc]);
+    paintImagePreview("single-yuv", canvas, activeDoc, () => active)
+      .catch(e=>{if(active && e.name !== "AbortError")setError(e.message);})
+      .finally(()=>{if(active)yuvRendering.current=false;});
+    return ()=>{active=false;yuvRendering.current=false;cancelImageRender("single-yuv");};
+  }, [activeDoc, compareMode]);
 
   useEffect(() => {
     if (!activeDoc || activeDoc.kind !== "raw" || !rawCanvas.current) return;
     const canvas = rawCanvas.current;
-    canvas.width = activeDoc.config.width;
-    canvas.height = activeDoc.config.height;
     let active=true;
-    imageJob<ImageData>({action:"render-raw",...activeDoc},activeDoc.file.name)
-      .then(image=>{if(active)canvas.getContext("2d",{alpha:false})?.putImageData(image,0,0);})
-      .catch(e=>{if(active)setError(e.message);});
-    return ()=>{active=false;};
-  }, [activeDoc]);
+    paintImagePreview("single-raw", canvas, activeDoc, () => active)
+      .catch(e=>{if(active && e.name !== "AbortError")setError(e.message);});
+    return ()=>{active=false;cancelImageRender("single-raw");};
+  }, [activeDoc, compareMode]);
 
   useEffect(() => {
     if (!stream || typeof VideoDecoder === "undefined") {
@@ -646,98 +634,59 @@ export default function MediaLab() {
       videoFrame.close();
       return;
     }
-    canvas.width = videoFrame.displayWidth;
-    canvas.height = videoFrame.displayHeight;
+    if (canvas.width !== videoFrame.displayWidth) canvas.width = videoFrame.displayWidth;
+    if (canvas.height !== videoFrame.displayHeight) canvas.height = videoFrame.displayHeight;
     canvas.getContext("2d", { alpha: false })?.drawImage(videoFrame, 0, 0);
     videoFrame.close();
   }, []);
 
-  const makeDecoder = useCallback(
-    (minimumFrame: number, run: number) => {
-      if (!stream) return null;
-      const nextDecoder = new VideoDecoder({
-        output: (videoFrame) => {
-          if (run !== decodeRun.current) {
-            videoFrame.close();
-            return;
-          }
-          const index = Math.round((videoFrame.timestamp * streamFps) / 1_000_000);
-          if (index >= minimumFrame) {
-            drawVideoFrame(videoFrame);
-            setStreamFrame(Math.min(index, stream.frames.length - 1));
-          } else {
-            videoFrame.close();
-          }
-        },
-        error: (decodeError) => {
-          setError(`浏览器解码失败：${decodeError.message}`);
-          stopStreamPlayback();
-        },
-      });
-      nextDecoder.configure({
-        codec: stream.codecString,
-        optimizeForLatency: true,
-      });
-      decoder.current = nextDecoder;
-      return nextDecoder;
-    },
-    [drawVideoFrame, stopStreamPlayback, stream, streamFps],
-  );
-
-  const chunkForFrame = useCallback(
-    (index: number) => {
-      if (!stream || !streamBytes) return null;
-      const frame = stream.frames[index];
-      if (!frame) return null;
-      return new EncodedVideoChunk({
-        type: frame.key ? "key" : "delta",
-        timestamp: Math.round((index * 1_000_000) / streamFps),
-        duration: Math.round(1_000_000 / streamFps),
-        data: frame.key?keyFrameData(streamBytes.subarray(0,frame.start),streamBytes.slice(frame.start,frame.end),stream.codecString):streamBytes.slice(frame.start, frame.end),
-      });
-    },
-    [stream, streamBytes, streamFps],
-  );
-
   const showEncodedFrame = useCallback(
     async (target: number) => {
-      if (!stream || !streamBytes || decoderSupport !== "supported") return;
+      if (!stream || !streamFile || decoderSupport !== "supported") return;
+      if (pendingSeek.current === target) return;
       stopStreamPlayback();
-      const firstKey = stream.frames.findIndex(frame => frame.key);
-      if (firstKey < 0 || target < firstKey) {
-        setError("此帧缺少前置关键帧，无法独立解码；原始帧统计仍可查看。");
-        streamCanvas.current?.getContext("2d")?.clearRect(0, 0, streamCanvas.current.width, streamCanvas.current.height);
-        return;
-      }
-      const run = ++decodeRun.current;
-      const nextDecoder = makeDecoder(target, run);
-      if (!nextDecoder) return;
       setError("");
-      const status=activity(`原码流定位帧 #${target}`);
+      const doc = {file: streamFile, analysis: stream, fps: streamFps};
+      if (nativeFrame.current) {
+        const displayed = Math.round(nativeFrame.current.timestamp * streamFps / 1e6);
+        if (displayed === target) return;
+        rememberVideoFrame(doc, displayed, nativeFrame.current, true);
+      }
+      const hit = cachedVideoFrame(doc, target);
+      if (hit) { drawVideoFrame(hit); return; }
+      const job = new AbortController();
+      videoJob.current = job;
+      pendingSeek.current = target;
+      const status = activity(`原码流定位帧 #${target}`);
       try {
-        for (let index = firstKey; index <= target; index += 1) {
-          const chunk = chunkForFrame(index);
-          if (chunk) nextDecoder.decode(chunk);
-          while (nextDecoder.decodeQueueSize > 60 && run===decodeRun.current) await new Promise(r=>setTimeout(r,2));
-          if(index%32===0)status.update((index-firstKey)/Math.max(1,target-firstKey+1)*99,"解码帧");
-        }
-        await nextDecoder.flush();
+        const frame = await seekVideoFrame(doc, target, job.signal, status.update);
+        if (job.signal.aborted) frame.close();
+        else drawVideoFrame(frame);
       } catch (caught) {
-        setError(caught instanceof Error ? `无法显示该帧：${caught.message}` : "无法显示该帧");
+        if (!job.signal.aborted) {
+          nativeFrame.current?.close();
+          nativeFrame.current = null;
+          const canvas = streamCanvas.current;
+          canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+          setError(caught instanceof Error ? `无法显示该帧：${caught.message}` : "无法显示该帧");
+        }
       } finally {
         status.end();
-        if (run === decodeRun.current) {
-          try {
-            nextDecoder.close();
-          } catch {
-            // Decoder can be closed by its error callback.
-          }
-          decoder.current = null;
-        }
+        if (videoJob.current === job) { videoJob.current = null; pendingSeek.current = null; }
       }
     },
-    [chunkForFrame, decoderSupport, makeDecoder, stopStreamPlayback, stream, streamBytes],
+    [decoderSupport, drawVideoFrame, stopStreamPlayback, stream, streamFile, streamFps],
   );
+
+  // The canvas is retained when entering Compare. Only initialize a new
+  // source/clock once, never on ordinary playback state changes.
+  const initialStill = useRef<typeof showEncodedFrame | null>(null);
+  useEffect(() => {
+    if (compareMode) { initialStill.current = null; return; }
+    if (decoderSupport !== "supported" || !stream || initialStill.current === showEncodedFrame) return;
+    initialStill.current = showEncodedFrame;
+    void showEncodedFrame(streamFrame);
+  }, [compareMode, decoderSupport, showEncodedFrame, stream, streamFrame]);
 
   function mappedTime(side:"left"|"right",seconds:number){
     const lf=leftStream?.fps||25,rf=rightStream?.fps||25;
@@ -763,37 +712,29 @@ export default function MediaLab() {
   );
 
   const startStreamPlayback = useCallback(() => {
-    if (!stream || !streamBytes || decoderSupport !== "supported") return;
+    if (!stream || !streamFile || decoderSupport !== "supported") return;
     stopStreamPlayback();
-    const firstKey = stream.frames.findIndex(frame => frame.key);
-    if (firstKey < 0) { setError("此文件缺少关键帧，原始帧统计仍可查看。"); return; }
-    const start = Math.max(firstKey, streamFrame >= stream.frames.length - 1 ? 0 : streamFrame);
-    if (start > streamFrame) setError(`文件开头缺少参考帧，从关键帧 #${firstKey} 开始播放。`);
-    const run = ++decodeRun.current;
-    const nextDecoder = makeDecoder(start, run);
-    if (!nextDecoder) return;
+    const job = new AbortController();
+    videoJob.current = job;
+    setError("");
     setStreamPlaying(true);
-    try { for (let index = firstKey; index <= start; index += 1) {
-      const chunk = chunkForFrame(index);
-      if (chunk) nextDecoder.decode(chunk);
-    } } catch (error) { stopStreamPlayback(); setError(String(error)); return; }
-    let next = start + 1;
-    playbackTimer.current = setInterval(() => {
-      if (next >= stream.frames.length) {
-        stopStreamPlayback();
-        return;
+    void playVideoFrames({ file: streamFile, analysis: stream, fps: streamFps }, streamFrame, job.signal, (frame, index) => {
+      drawVideoFrame(frame);
+      setStreamFrame(index);
+    }).catch(error => {
+      if (!job.signal.aborted) setError(`浏览器解码失败：${error.message}`);
+    }).finally(() => {
+      if (videoJob.current === job) {
+        videoJob.current = null;
+        setStreamPlaying(false);
       }
-      const chunk = chunkForFrame(next);
-      try { if (chunk) nextDecoder.decode(chunk); } catch (error) { stopStreamPlayback(); setError(String(error)); }
-      next += 1;
-    }, 1000 / Math.max(1, streamFps));
+    });
   }, [
-    chunkForFrame,
     decoderSupport,
-    makeDecoder,
+    drawVideoFrame,
     stopStreamPlayback,
     stream,
-    streamBytes,
+    streamFile,
     streamFps,
     streamFrame,
   ]);
@@ -824,35 +765,30 @@ export default function MediaLab() {
     });
   };
 
-  const updateRawConfig = async (
-    field: "width" | "height" | "bitDepth" | "bayer" | "packing",
-    value: string,
-  ) => {
-    if (!activeDoc || activeDoc.kind !== "raw") return;
+  const reconfigureRawDocument = async (doc: ImageDocument) => {
+    if (busy || doc.kind !== "raw" || rawConfigurationTasks.current.has(doc.id)) return;
+    rawConfigurationTasks.current.add(doc.id);
+    const epoch = parseEpoch.current;
     try {
-      const next: RawConfig = {
-        ...activeDoc.config,
-        width: field === "width" ? Math.max(1, Number(value)) : activeDoc.config.width,
-        height: field === "height" ? Math.max(1, Number(value)) : activeDoc.config.height,
-        bitDepth: field === "bitDepth" ? Math.max(1, Number(value)) : activeDoc.config.bitDepth,
-        bayer: field === "bayer" ? (value as BayerPattern) : activeDoc.config.bayer,
-        packing: field === "packing" ? (value as RawPacking) : activeDoc.config.packing,
-        frameBytes: 0,
-        reason: "手动调整",
-      };
-      next.frameBytes = bytesForRawFrame(next.width, next.height, next.bitDepth, next.packing);
-      const epoch=parseEpoch.current;
-      const {values,levels}=await imageJob<{values:Uint16Array;levels:RawLevels}>({action:"parse-raw",bytes:activeDoc.bytes,config:next},activeDoc.file.name);
-      if(epoch!==parseEpoch.current)return;
-      updateRawDoc(activeDoc.id, (doc) => ({
-        ...doc,
-        config: next,
-        values,
-        levels,
-      }));
+      const config = await requestRawConfig(doc.file, doc.config, "edit");
+      if (!config || epoch !== parseEpoch.current) return;
+      const decodeNeeded = config.width !== doc.config.width || config.height !== doc.config.height ||
+        config.bitDepth !== doc.config.bitDepth || config.packing !== doc.config.packing;
+      if (!decodeNeeded && config.bayer === doc.config.bayer) return;
+      const { values, levels } = decodeNeeded
+        ? await imageJob<{ values: Uint16Array; levels: RawLevels }>({
+          action: "parse-raw", bytes: doc.bytes, config,
+        }, doc.file.name)
+        : doc;
+      if (epoch !== parseEpoch.current) return;
+      updateRawDoc(doc.id, (current) => ({ ...current, config, values, levels }));
       setError("");
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "RAW 参数无效");
+      if (epoch === parseEpoch.current) {
+        setError(caught instanceof Error ? `RAW 参数未应用：${caught.message}` : "RAW 参数未应用，请检查后重试。");
+      }
+    } finally {
+      rawConfigurationTasks.current.delete(doc.id);
     }
   };
 
@@ -905,7 +841,7 @@ export default function MediaLab() {
       {parseProgress && <section className="parse-progress" aria-live="polite">
         <div><strong>{parseProgress.name} · {parseProgress.phase}</strong><span>{Math.floor(parseProgress.percent)}%</span></div>
         <progress max={100} value={parseProgress.percent} aria-label="文件解析进度" />
-        <small>按文件读取量与帧结构扫描阶段估算</small>
+        <small>{parseProgress.phase === "正在解析图片" ? "按本批次已处理的文件数量计算" : "按文件读取量与帧结构扫描阶段估算"}</small>
       </section>}
 
       {!hasContent && (
@@ -927,7 +863,7 @@ export default function MediaLab() {
       )}
 
       {pendingItems.length > 0 && (
-        <section className="kind-picker shell">
+        <section className={`kind-picker shell${imageDocs.length ? " with-images" : ""}`}>
           <div className="picker-copy">
             <h2>确认每个文件的解析方式</h2>
             <p>类型选项位于文件名右侧。图片最多 10 个；视频可追加多个；文件总量上限 4.2 GB。</p>
@@ -939,16 +875,18 @@ export default function MediaLab() {
                 <div>
                   <strong title={item.file.name}>{item.file.name}</strong>
                   <small>{formatBytes(item.file.size)} · {fileDate(item.file)}</small>
+                  {item.importError && <small className="pending-error">{item.importError}</small>}
                 </div>
-                <label>
+                <div className="pending-controls"><label>
                   <span>解析选项</span>
                   <select
                     value={item.kind}
+                    disabled={busy}
                     onChange={(event) =>
                       setPendingItems((items) =>
                         items.map((entry) =>
                           entry.id === item.id
-                            ? { ...entry, kind: event.target.value as MediaKind }
+                            ? { ...entry, kind: event.target.value as MediaKind, importError: undefined }
                             : entry,
                         ),
                       )
@@ -961,6 +899,10 @@ export default function MediaLab() {
                     ))}
                   </select>
                 </label>
+                  <button type="button" className="button subtle remove-pending" disabled={busy}
+                    aria-label={`移除 ${item.file.name}`}
+                    onClick={() => setPendingItems(items => items.filter(entry => entry.id !== item.id))}>移除</button>
+                </div>
               </div>
             ))}
           </div>
@@ -993,6 +935,7 @@ export default function MediaLab() {
                 <CompareImageViewer
                   side="Left"
                   doc={leftImage}
+                  onReconfigure={() => void reconfigureRawDocument(leftImage)}
                   onYuvMode={(mode) => updateYuvDoc(leftImage.id, (doc) => ({ ...doc, displayMode: mode }))}
                   onPixelValues={(pixelValues) => updateYuvDoc(leftImage.id, (doc) => ({ ...doc, pixelValues }))}
                   onColor={color=>updateYuvDoc(leftImage.id,doc=>({...doc,config:{...doc.config,...color}}))}
@@ -1002,6 +945,7 @@ export default function MediaLab() {
                 <CompareImageViewer
                   side="Right"
                   doc={rightImage}
+                  onReconfigure={() => void reconfigureRawDocument(rightImage)}
                   onYuvMode={(mode) => updateYuvDoc(rightImage.id, (doc) => ({ ...doc, displayMode: mode }))}
                   onPixelValues={(pixelValues) => updateYuvDoc(rightImage.id, (doc) => ({ ...doc, pixelValues }))}
                   onColor={color=>updateYuvDoc(rightImage.id,doc=>({...doc,config:{...doc.config,...color}}))}
@@ -1020,6 +964,7 @@ export default function MediaLab() {
               <YuvViewer
                 doc={activeDoc}
                 canvasRef={yuvCanvas}
+                rendering={yuvRendering}
                 onConfig={updateYuvConfig}
                 onCandidate={(candidate) =>
                   updateYuvDoc(activeDoc.id, (doc) => ({ ...doc, config: candidate, frame: 0 }))
@@ -1042,7 +987,7 @@ export default function MediaLab() {
               <RawViewer
                 doc={activeDoc}
                 canvasRef={rawCanvas}
-                onConfig={updateRawConfig}
+                onReconfigure={() => void reconfigureRawDocument(activeDoc)}
                 onUpdate={(update) => updateRawDoc(activeDoc.id, update)}
               />
             ) : (
@@ -1053,7 +998,7 @@ export default function MediaLab() {
         </section>
       )}
 
-      {stream && streamFile && streamBytes && (
+      {stream && streamFile && (
         <section className={`workspace shell stream-workspace ${compareMode && leftStream && rightStream ? "comparing" : ""}`} onDragOver={(event) => event.preventDefault()} onDrop={onDrop}>
           <StreamTabs
             docs={streamDocs}
@@ -1075,7 +1020,10 @@ export default function MediaLab() {
                   Math.max(0, rightStream.analysis.frames.findIndex(frame => frame.key)) / rightStream.fps,
                 ) : undefined;
                 leftVideoRef.current?.play(time);
-                rightVideoRef.current?.play(time==null?undefined:Math.max(0,mappedTime("left",time)));
+                rightVideoRef.current?.play(
+                  time == null ? undefined : Math.max(0, mappedTime("left", time)),
+                  syncPlayback && alignment === "frame" ? leftStream.fps : undefined,
+                );
               }}>▶ Play Both</button>
               <button type="button" className="button subtle" onClick={() => {
                 leftVideoRef.current?.pause();
@@ -1106,7 +1054,7 @@ export default function MediaLab() {
           <div className="stream-stats">
             <Metric label="分辨率" value={stream.width ? `${stream.width} × ${stream.height}` : "未读出"} />
             <Metric label="编码帧" value={stream.frames.length.toLocaleString("zh-CN")} />
-            <Metric label="I 帧" value={stream.keyframes.toLocaleString("zh-CN")} />
+            <Metric label="关键帧" value={stream.keyframes.toLocaleString("zh-CN")} />
             <Metric label="最大帧" value={formatBytes(stream.maxFrameSize)} />
             <Metric label="最小帧" value={formatBytes(stream.minFrameSize)} />
             <Metric label="估算时长" value={formatDuration(duration)} />
@@ -1125,32 +1073,37 @@ export default function MediaLab() {
                 </span>
               </div>
               <div className="canvas-stage stream-stage">
-                <canvas ref={streamCanvas} aria-label="H.26x 解码画面" />
-                <div className="current-frame-badge">
-                  <span>当前播放帧</span>
-                  <strong>#{streamFrame}</strong>
-                  <em>{selectedFrame?.type ?? "—"} · {formatBytes(selectedFrame?.size ?? 0)}</em>
-                </div>
-                {decoderSupport !== "supported" && (
-                  <div className="empty-canvas">
-                    <b>码流分析已完成</b>
-                    <span>当前浏览器不支持该码流的 WebCodecs 解码，逐帧统计仍可使用。</span>
+                <div className="video-picture" style={pictureStyle(stream)}>
+                  <canvas ref={streamCanvas} aria-label="H.26x 解码画面" />
+                  <div className="current-frame-badge">
+                    <span>当前播放帧</span>
+                    <strong>#{streamFrame}</strong>
+                    <em>{selectedFrame?.type ?? "—"} · {formatBytes(selectedFrame?.size ?? 0)}</em>
                   </div>
-                )}
+                  {decoderSupport !== "supported" && (
+                    <div className="empty-canvas">
+                      <b>码流分析已完成</b>
+                      <span>当前浏览器无法解码该码流，逐帧统计仍可使用。</span>
+                    </div>
+                  )}
+                  <PlaybackControls
+                    playing={streamPlaying}
+                    frame={streamFrame}
+                    count={stream.frames.length}
+                    fps={streamFps}
+                    disabled={decoderSupport !== "supported"}
+                    onToggle={() => streamPlaying ? stopStreamPlayback() : startStreamPlayback()}
+                    onFrame={selectStreamFrame}
+                    onFps={(fps) => {
+                      stopStreamPlayback();
+                      nativeFrame.current?.close();
+                      nativeFrame.current = null;
+                      setStreamFps(fps);
+                      if (activeStreamDoc) setStreamDocs((docs) => docs.map((doc) => doc.id === activeStreamDoc.id ? { ...doc, fps, fpsSource: "manual" } : doc));
+                    }}
+                  />
+                </div>
               </div>
-              <PlaybackControls
-                playing={streamPlaying}
-                frame={streamFrame}
-                count={stream.frames.length}
-                fps={streamFps}
-                disabled={decoderSupport !== "supported"}
-                onToggle={() => streamPlaying ? stopStreamPlayback() : startStreamPlayback()}
-                onFrame={selectStreamFrame}
-                onFps={(fps) => {
-                  setStreamFps(fps);
-                  if (activeStreamDoc) setStreamDocs((docs) => docs.map((doc) => doc.id === activeStreamDoc.id ? { ...doc, fps } : doc));
-                }}
-              />
             </div>
 
             <details className="bitstream-panel stream-details">
@@ -1161,6 +1114,9 @@ export default function MediaLab() {
                 <div><dt>Codec String</dt><dd>{stream.codecString}</dd></div>
                 <div><dt>Profile</dt><dd>{stream.profile ?? "—"}</dd></div>
                 <div><dt>Level</dt><dd>{stream.level ?? "—"}</dd></div>
+                <div><dt>帧率</dt><dd>{Number(streamFps.toFixed(3))} fps · {fpsSourceLabel(activeStreamDoc?.fpsSource)}</dd></div>
+                <div><dt>帧大小口径</dt><dd>Annex-B 访问单元 · 含起始码及归属的非图像 NAL</dd></div>
+                {stream.hasBFrames && <div><dt>帧序</dt><dd>帧号为码流顺序；含 B 帧的显示时间请以 Windows 版为准</dd></div>}
                 <div><dt>NAL 单元</dt><dd>{stream.nalCount.toLocaleString("zh-CN")}</dd></div>
                 <div><dt>平均帧大小</dt><dd>{formatBytes(stream.averageFrameSize)}</dd></div>
                 <div><dt>最大帧大小</dt><dd>{formatBytes(stream.maxFrameSize)}</dd></div>
@@ -1182,8 +1138,8 @@ export default function MediaLab() {
             <div className="section-heading">
               <div><h2>逐帧编码大小 <small>#{streamFrame} · {selectedFrame?.type} · {formatBytes(selectedFrame?.size ?? 0)}</small></h2></div>
               <div className="legend">
-                <span><i className="key-color" /> I 帧</span>
-                <span><i className="delta-color" /> P 帧</span>
+                <span><i className="key-color" /> 关键帧</span>
+                <span><i className="delta-color" /> 其他帧</span>
               </div>
             </div>
             <div className="chart-shell">
@@ -1743,6 +1699,7 @@ type PixelOverlayConfig = {
 function CompareImageViewer({
   side,
   doc,
+  onReconfigure,
   onYuvMode,
   onPixelValues,
   onColor,
@@ -1751,6 +1708,7 @@ function CompareImageViewer({
 }: {
   side: "Left" | "Right";
   doc: ImageDocument;
+  onReconfigure: () => void;
   onYuvMode: (mode: YuvDisplayMode) => void;
   onPixelValues: (mode: PixelValuesMode) => void;
   onColor: (color:Pick<YuvCandidate,"colorMatrix"|"colorRange">)=>void;
@@ -1759,6 +1717,7 @@ function CompareImageViewer({
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [pixel, setPixel] = useState({ x: 0, y: 0 });
+  const [previewError, setPreviewError] = useState("");
   const raster = doc.kind === "heic" || doc.kind === "image";
   const yuvSize = doc.kind === "yuv"
     ? yuvDisplaySize(doc.config.width, doc.config.height, doc.config.format, doc.displayMode)
@@ -1766,15 +1725,15 @@ function CompareImageViewer({
   const width = doc.kind === "yuv" || doc.kind === "raw" ? yuvSize?.width ?? doc.config.width : doc.width;
   const height = doc.kind === "yuv" || doc.kind === "raw" ? yuvSize?.height ?? doc.config.height : doc.height;
   useEffect(() => {
+    setPreviewError("");
     if ((doc.kind !== "raw" && doc.kind !== "yuv") || !canvasRef.current) return;
     const canvas = canvasRef.current;
-    canvas.width = width;
-    canvas.height = height;
     let active=true;
-    imageJob<ImageData>({action:doc.kind==="yuv"?"render-yuv":"render-raw",...doc,mode:doc.kind==="yuv"?doc.displayMode:doc.mode},doc.file.name)
-      .then(image=>{if(active)canvas.getContext("2d",{alpha:false})?.putImageData(image,0,0);}).catch(()=>{});
-    return ()=>{active=false;};
-  }, [doc, height, raster, width]);
+    const lane = `compare-${side}`;
+    paintImagePreview(lane, canvas, doc, () => active)
+      .catch(error=>{if(active && error.name !== "AbortError")setPreviewError(error.message);});
+    return ()=>{active=false;cancelImageRender(lane);};
+  }, [doc, height, side, width]);
   const format = doc.kind === "yuv"
     ? `${doc.config.format} · ${YUV_DISPLAY_MODES.find((item) => item.value === doc.displayMode)?.label} · 帧 ${doc.frame + 1}/${doc.config.frameCount}`
     : doc.kind === "raw"
@@ -1782,6 +1741,7 @@ function CompareImageViewer({
       : doc.kind === "heic" ? "HEIC" : "RGB";
   return <div className="compare-side">
     <div className="compare-side-label"><b>{side}</b><span title={doc.file.name}>{doc.file.name}</span><em>{format}</em>
+      {doc.kind === "raw" && <button className="raw-reconfigure" type="button" onClick={onReconfigure}>重新配置 RAW</button>}
       {doc.kind === "yuv" && <div className="compare-yuv-controls">
         <YuvColorControls config={doc.config} onChange={onColor}/>
         <label className="display-mode-control">Display:
@@ -1806,7 +1766,7 @@ function CompareImageViewer({
       syncState={syncState}
       onViewChange={onViewChange}
       onPixel={(x, y) => setPixel({ x, y })}
-      status={doc.kind === "yuv"
+      status={previewError ? `预览失败：${previewError}` : doc.kind === "yuv"
         ? yuvPixelStatus(doc, pixel.x, pixel.y, width, height)
         : `${width}×${height} | ${format} | X:${pixel.x} Y:${pixel.y}`}
       className="compare-image-viewer"
@@ -1825,6 +1785,7 @@ function CompareImageViewer({
 function YuvViewer({
   doc,
   canvasRef,
+  rendering,
   onConfig,
   onCandidate,
   onFrame,
@@ -1834,6 +1795,7 @@ function YuvViewer({
   onColor,
 }: {
   doc: YuvDocument;
+  rendering: React.RefObject<boolean>;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   onConfig: (field: "width" | "height" | "format", value: string) => void;
   onCandidate: (candidate: YuvCandidate) => void;
@@ -1848,6 +1810,7 @@ function YuvViewer({
   useEffect(() => {
     if (!playing) return;
     const timer = setInterval(() => {
+      if (rendering.current) return;
       if (doc.frame >= doc.config.frameCount - 1) {
         setPlaying(false);
       } else {
@@ -1855,7 +1818,7 @@ function YuvViewer({
       }
     }, 1000 / Math.max(1, doc.fps));
     return () => clearInterval(timer);
-  }, [doc.fps, doc.frame, doc.config.frameCount, onFrame, playing]);
+  }, [doc.fps, doc.frame, doc.config.frameCount, onFrame, playing, rendering]);
   const displaySize = yuvDisplaySize(
     doc.config.width,
     doc.config.height,
@@ -1952,43 +1915,25 @@ function YuvViewer({
 function RawViewer({
   doc,
   canvasRef,
-  onConfig,
+  onReconfigure,
   onUpdate,
 }: {
   doc: RawDocument;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
-  onConfig: (field: "width" | "height" | "bitDepth" | "bayer" | "packing", value: string) => void;
+  onReconfigure: () => void;
   onUpdate: (update: (doc: RawDocument) => RawDocument) => void;
 }) {
   const [pixel, setPixel] = useState({ x: 0, y: 0 });
-  const rawValue = doc.values[pixel.y * doc.config.width + pixel.x] ?? 0;
-  const channel = bayerChannel(doc.config.bayer, pixel.x, pixel.y);
+  const x = Math.min(pixel.x, doc.config.width - 1);
+  const y = Math.min(pixel.y, doc.config.height - 1);
+  const rawValue = doc.values[y * doc.config.width + x] ?? 0;
+  const channel = bayerChannel(doc.config.bayer, x, y);
   const packingLabel = RAW_PACKINGS.find((item) => item.value === doc.config.packing)?.label ?? doc.config.packing;
   return (
     <div className="workspace-grid">
       <aside className="control-panel panel raw-controls">
-        <PanelTitle step="RAW" title="RAW 参数" subtitle="自动识别后仍可手动校正" />
-        <div className="field-pair">
-          <label>宽度<input type="number" min="1" value={doc.config.width} onChange={(event) => onConfig("width", event.target.value)} /></label>
-          <label>高度<input type="number" min="1" value={doc.config.height} onChange={(event) => onConfig("height", event.target.value)} /></label>
-        </div>
-        <div className="field-pair">
-          <label>Bit Depth
-            <select value={doc.config.bitDepth} onChange={(event) => onConfig("bitDepth", event.target.value)}>
-              {[8, 10, 12, 14, 16].map((value) => <option key={value} value={value}>{value} bit</option>)}
-            </select>
-          </label>
-          <label>Bayer
-            <select value={doc.config.bayer} onChange={(event) => onConfig("bayer", event.target.value)}>
-              {BAYER_PATTERNS.map((pattern) => <option key={pattern}>{pattern}</option>)}
-            </select>
-          </label>
-        </div>
-        <label>Packing Format
-          <select value={doc.config.packing} onChange={(event) => onConfig("packing", event.target.value)}>
-            {RAW_PACKINGS.map((packing) => <option key={packing.value} value={packing.value}>{packing.label}</option>)}
-          </select>
-        </label>
+        <PanelTitle step="RAW" title="RAW 参数" subtitle="查看当前解析参数" />
+        <button className="raw-reconfigure" type="button" onClick={onReconfigure}>重新配置 RAW</button>
         <label>显示模式
           <select value={doc.mode} onChange={(event) => onUpdate((current) => ({ ...current, mode: event.target.value as RawViewMode }))}>
             <option value="rgb">Demosaic RGB</option>
@@ -2004,7 +1949,7 @@ function RawViewer({
           <label>Preview Gain<input type="number" min="0.1" max="16" step="0.1" value={doc.gain} onChange={(event) => onUpdate((current) => ({ ...current, gain: Math.max(0.1, Number(event.target.value) || 1) }))} /></label>
         </div>
         <div className="detected">
-          <span>检测结果</span>
+          <span>当前参数</span>
           <strong>{doc.config.width} × {doc.config.height} · {doc.config.bayer} · {doc.config.bitDepth} bit</strong>
           <small>{packingLabel} · {formatBytes(doc.config.frameBytes)}</small>
           <small>数据范围 {doc.levels.min}–{doc.levels.max} · 拉伸 {doc.levels.low}–{doc.levels.high}</small>
@@ -2018,7 +1963,7 @@ function RawViewer({
         height={doc.config.height}
         resetKey={`${doc.id}-${doc.config.width}-${doc.config.height}`}
         onPixel={(x, y) => setPixel({ x, y })}
-        status={`${doc.config.width}×${doc.config.height} | ${doc.config.bayer} | RAW${doc.config.bitDepth} | X:${pixel.x} Y:${pixel.y} RAW:${rawValue} ${channel}`}
+        status={`${doc.config.width}×${doc.config.height} | ${doc.config.bayer} | RAW${doc.config.bitDepth} | X:${x} Y:${y} RAW:${rawValue} ${channel}`}
       >
         <canvas ref={canvasRef} aria-label="Bayer RAW 图像预览" />
       </ImageViewport>
@@ -2035,11 +1980,11 @@ const CompareStreamViewer = forwardRef<CompareStreamHandle, {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const nativeFrame=useRef<VideoFrame|null>(null);
   useEffect(()=>()=>{nativeFrame.current?.close();nativeFrame.current=null;},[doc.id]);
-  const decoderRef = useRef<VideoDecoder | null>(null);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const runRef = useRef(0);
+  const jobRef = useRef<AbortController | null>(null);
+  const pendingSeek = useRef<number | null>(null);
+  const playingRef = useRef(false);
   const frameRef = useRef(0);
-  const nextFeedRef = useRef(0);
+  const catchUpRef = useRef(0);
   const [frame, setFrame] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [decodeMessage, setDecodeMessage] = useState("");
@@ -2048,11 +1993,11 @@ const CompareStreamViewer = forwardRef<CompareStreamHandle, {
   const count = doc.analysis.frames.length;
 
   const pause = useCallback(() => {
-    if (timerRef.current) clearInterval(timerRef.current);
-    timerRef.current = null;
-    runRef.current += 1;
-    try { decoderRef.current?.close(); } catch { /* already closed */ }
-    decoderRef.current = null;
+    jobRef.current?.abort();
+    jobRef.current = null;
+    pendingSeek.current = null;
+    playingRef.current = false;
+    catchUpRef.current = 0;
     setPlaying(false);
   }, []);
 
@@ -2067,155 +2012,128 @@ const CompareStreamViewer = forwardRef<CompareStreamHandle, {
       .then((result) => active && setSupport(result.supported ? "supported" : "unsupported"))
       .catch(() => active && setSupport("unsupported"));
     return () => { active = false; pause(); };
-  }, [doc.id, doc.analysis.codecString, pause]);
+  }, [doc.id, doc.analysis.codecString, fps, pause]);
 
-  const chunk = useCallback((index: number) => {
-    const item = doc.analysis.frames[index];
-    if (!item) return null;
-    return new EncodedVideoChunk({
-      type: item.key ? "key" : "delta",
-      timestamp: Math.round(index * 1_000_000 / fps),
-      duration: Math.round(1_000_000 / fps),
-      data: item.key?keyFrameData(doc.bytes.subarray(0,item.start),doc.bytes.slice(item.start,item.end),doc.analysis.codecString):doc.bytes.slice(item.start, item.end),
-    });
-  }, [doc, fps]);
-
-  const createDecoder = useCallback((minimum: number, run: number) => {
-    const decoder = new VideoDecoder({
-      output: (videoFrame) => {
-        if (run !== runRef.current) { videoFrame.close(); return; }
-        const index = Math.max(0, Math.min(count - 1, Math.round(videoFrame.timestamp * fps / 1_000_000)));
-        if (index < minimum) { videoFrame.close(); return; }
-        nativeFrame.current?.close();nativeFrame.current=videoFrame.clone();
-        const canvas = canvasRef.current;
-        if (canvas) {
-          canvas.width = videoFrame.displayWidth;
-          canvas.height = videoFrame.displayHeight;
-          canvas.getContext("2d", { alpha: false })?.drawImage(videoFrame, 0, 0);
-        }
-        videoFrame.close();
-        frameRef.current = index;
-        setFrame(index);
-      },
-      error: (error) => { setDecodeMessage(error.message); pause(); },
-    });
-    decoder.configure({ codec: doc.analysis.codecString, optimizeForLatency: true });
-    decoderRef.current = decoder;
-    return decoder;
-  }, [count, doc.analysis.codecString, fps, pause]);
+  const drawFrame = useCallback((videoFrame: VideoFrame, index: number) => {
+    nativeFrame.current?.close();
+    nativeFrame.current = videoFrame.clone();
+    const canvas = canvasRef.current;
+    if (canvas) {
+      if (canvas.width !== videoFrame.displayWidth) canvas.width = videoFrame.displayWidth;
+      if (canvas.height !== videoFrame.displayHeight) canvas.height = videoFrame.displayHeight;
+      canvas.getContext("2d", { alpha: false })?.drawImage(videoFrame, 0, 0);
+    }
+    videoFrame.close();
+    frameRef.current = index;
+    setFrame(index);
+  }, []);
 
   const seekFrame = useCallback(async (target: number, notify: boolean) => {
     const next = Math.max(0, Math.min(count - 1, target));
+    if (notify) onSeek(next / fps);
+    if (pendingSeek.current === next) return;
     pause();
     frameRef.current = next;
     setFrame(next);
-    if (notify) onSeek(next / fps);
     if (support !== "supported") return;
-    const firstKey = doc.analysis.frames.findIndex(item => item.key);
-    if (firstKey < 0 || next < firstKey) {
-      setDecodeMessage("此帧缺少前置关键帧；原始帧统计仍可查看。");
-      const canvas = canvasRef.current;
-      canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-      return;
-    }
     setDecodeMessage("");
-    const run = ++runRef.current;
-    const decoder = createDecoder(next, run);
-    const status=activity(`${doc.file.name} · 定位 #${next}`);
+    if (nativeFrame.current) {
+      const displayed = Math.round(nativeFrame.current.timestamp * fps / 1e6);
+      if (displayed === next) return;
+      rememberVideoFrame(doc, displayed, nativeFrame.current, true);
+    }
+    const hit = cachedVideoFrame(doc, next);
+    if (hit) { drawFrame(hit, next); return; }
+    const job = new AbortController();
+    jobRef.current = job;
+    pendingSeek.current = next;
+    const status = activity(`${doc.file.name} · 定位 #${next}`);
     try {
-      for (let index = firstKey; index <= next; index += 1) {
-        const encoded = chunk(index);
-        if (encoded) decoder.decode(encoded);
-        while(decoder.decodeQueueSize>60&&run===runRef.current)await new Promise(r=>setTimeout(r,2));
-        if(index%32===0)status.update((index-firstKey)/Math.max(1,next-firstKey+1)*99,"解码帧");
+      const output = await seekVideoFrame(doc, next, job.signal, status.update);
+      if (job.signal.aborted) output.close();
+      else {
+        drawFrame(output, next);
+        setDecodeMessage("");
       }
-      await decoder.flush();
     } catch (error) {
-      if (run === runRef.current) setDecodeMessage(String(error));
+      if (!job.signal.aborted) {
+        nativeFrame.current?.close();
+        nativeFrame.current = null;
+        const canvas = canvasRef.current;
+        canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+        setDecodeMessage(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       status.end();
-      if (run === runRef.current) {
-        try { decoder.close(); } catch { /* already closed */ }
-        decoderRef.current = null;
-      }
+      if (jobRef.current === job) { jobRef.current = null; pendingSeek.current = null; }
     }
-  }, [chunk, count, createDecoder, doc.analysis, fps, onSeek, pause, support]);
+  }, [count, doc, drawFrame, fps, onSeek, pause, support]);
 
-  const play = useCallback((seconds?: number) => {
+  const initialStill = useRef<StreamDocument | null>(null);
+  useEffect(() => {
+    if (support !== "supported" || initialStill.current === doc) return;
+    initialStill.current = doc;
+    void seekFrame(doc.analysis.keyframeIndices[0] ?? 0, false);
+  }, [doc, seekFrame, support]);
+
+  const play = useCallback((seconds?: number, clockFps?: number) => {
     if (support !== "supported" || !count) return;
     pause();
-    const firstKey = doc.analysis.frames.findIndex(item => item.key);
-    if (firstKey < 0) { setDecodeMessage("此文件缺少关键帧；原始帧统计仍可查看。"); return; }
-    const requested = seconds == null ? frameRef.current : Math.round(seconds * fps);
-    const start = Math.max(firstKey, requested >= count - 1 ? 0 : requested);
+    const start = seconds == null ? frameRef.current : videoIndexAt(seconds, fps, count);
     setDecodeMessage("");
-    frameRef.current = start;
-    setFrame(start);
-    const run = ++runRef.current;
-    const decoder = createDecoder(start, run);
-    try { for (let index = firstKey; index <= start; index += 1) {
-      const encoded = chunk(index);
-      if (encoded) decoder.decode(encoded);
-    } } catch (error) { pause(); setDecodeMessage(String(error)); return; }
-    nextFeedRef.current = start + 1;
+    const job = new AbortController();
+    jobRef.current = job;
+    playingRef.current = true;
     setPlaying(true);
-    timerRef.current = setInterval(() => {
-      if (nextFeedRef.current >= count) { pause(); return; }
-      const encoded = chunk(nextFeedRef.current);
-      try { if (encoded) decoder.decode(encoded); } catch (error) { pause(); setDecodeMessage(String(error)); }
-      nextFeedRef.current += 1;
-    }, 1000 / fps);
-  }, [chunk, count, createDecoder, doc.analysis, fps, pause, support]);
+    void playVideoFrames(doc, start, job.signal, drawFrame, () => catchUpRef.current, clockFps).catch(error => {
+      if (!job.signal.aborted) setDecodeMessage(error instanceof Error ? error.message : String(error));
+    }).finally(() => {
+      if (jobRef.current === job) pause();
+    });
+  }, [count, doc, drawFrame, fps, pause, support]);
 
   useImperativeHandle(ref, () => ({
     play,
     pause,
-    seekTime: (seconds) => void seekFrame(Math.round(seconds * fps), false),
+    seekTime: (seconds) => void seekFrame(videoIndexAt(seconds, fps, count), false),
     step: (delta) => void seekFrame(frameRef.current + delta, false),
     currentTime: () => frameRef.current / fps,
-    isPlaying: () => timerRef.current !== null,
+    isPlaying: () => playingRef.current,
     catchUp: (seconds) => {
-      const decoder = decoderRef.current;
-      if (!timerRef.current || !decoder || decoder.state !== "configured") return;
-      const target = Math.min(count - 1, Math.round(seconds * fps));
-      try {
-        // Feed the missing frames into the same decoder; do not pause or lose references.
-        while (nextFeedRef.current <= target && decoder.decodeQueueSize < 60) {
-          const encoded = chunk(nextFeedRef.current++);
-          if (encoded) decoder.decode(encoded);
-        }
-      } catch (error) { pause(); setDecodeMessage(String(error)); }
+      if (!playingRef.current) return;
+      catchUpRef.current = Math.min(videoIndexAt(seconds, fps, count), frameRef.current + 12);
     },
-  }), [chunk, count, fps, pause, play, seekFrame]);
+  }), [count, fps, pause, play, seekFrame]);
 
   const selected = doc.analysis.frames[frame];
   return <section className="panel compare-video-card">
     <div className="compare-side-label"><b>{side}</b><span title={doc.file.name}>{doc.file.name}</span><em>{doc.analysis.codecLabel}</em></div>
     <div className="canvas-stage compare-video-stage">
-      <canvas ref={canvasRef} aria-label={`${side} H.26x 解码画面`} />
-      <div className="current-frame-badge"><span>当前帧</span><strong>#{frame}</strong><em>{selected?.type ?? "—"} · {formatBytes(selected?.size ?? 0)}</em></div>
-      {support !== "supported" && <div className="empty-canvas"><b>码流分析可用</b><span>{support === "checking" ? "正在检查浏览器解码器…" : "浏览器无法解码此码流"}</span></div>}
-      {support === "supported" && decodeMessage && <div className="empty-canvas"><b>当前帧无法解码</b><span>{decodeMessage}</span></div>}
+      <div className="video-picture" style={pictureStyle(doc.analysis)}>
+        <canvas ref={canvasRef} aria-label={`${side} H.26x 解码画面`} />
+        <div className="current-frame-badge"><span>当前帧</span><strong>#{frame}</strong><em>{selected?.type ?? "—"} · {formatBytes(selected?.size ?? 0)}</em></div>
+        {support !== "supported" && <div className="empty-canvas"><b>码流分析可用</b><span>{support === "checking" ? "正在检查浏览器解码器…" : "浏览器无法解码此码流"}</span></div>}
+        {support === "supported" && decodeMessage && <div className="empty-canvas"><b>当前帧无法解码</b><span>{decodeMessage}</span></div>}
+        <PlaybackControls
+          playing={playing}
+          frame={frame}
+          count={count}
+          fps={fps}
+          disabled={support !== "supported"}
+          onToggle={() => playing ? pause() : play()}
+          onFrame={(next) => {
+            const delta = next - frameRef.current;
+            if (Math.abs(delta) === 1) {
+              void seekFrame(next, false);
+              onStep(delta);
+            } else {
+              void seekFrame(next, true);
+            }
+          }}
+        />
+      </div>
     </div>
-    <PlaybackControls
-      playing={playing}
-      frame={frame}
-      count={count}
-      fps={fps}
-      disabled={support !== "supported"}
-      onToggle={() => playing ? pause() : play()}
-      onFrame={(next) => {
-        const delta = next - frameRef.current;
-        if (Math.abs(delta) === 1) {
-          void seekFrame(next, false);
-          onStep(delta);
-        } else {
-          void seekFrame(next, true);
-        }
-      }}
-      onFps={() => undefined}
-    />
-    <div className="compare-video-meta">{doc.analysis.width || "—"}×{doc.analysis.height || "—"} · {count.toLocaleString("zh-CN")} 帧 · WebCodecs <OriginalFrameButton doc={doc} index={frame} onPause={pause} getSnapshot={()=>nativeFrame.current&&Math.round(nativeFrame.current.timestamp*fps/1e6)===frame?nativeFrame.current.clone():null}/></div>
+    <div className="compare-video-meta">{doc.analysis.width || "—"}×{doc.analysis.height || "—"} · {count.toLocaleString("zh-CN")} 帧 · {Number(fps.toFixed(3))} fps · {fpsSourceLabel(doc.fpsSource)} <OriginalFrameButton doc={doc} index={frame} onPause={pause} getSnapshot={()=>nativeFrame.current&&Math.round(nativeFrame.current.timestamp*fps/1e6)===frame?nativeFrame.current.clone():null}/></div>
     <VideoDivider />
     <CompareFrameChart analysis={doc.analysis} frame={frame} onSelect={(index) => void seekFrame(index, true)} />
   </section>;
@@ -2266,7 +2184,7 @@ function CompareFrameChart({ analysis, frame, onSelect }: { analysis: StreamAnal
         style={{ height: `${Math.max(3, bar.size / max * 100)}%` }}
         title={`帧 ${bar.index} · ${formatBytes(bar.size)}${bar.rangeEnd - bar.rangeStart > 1 ? "（区间峰值）" : ""}`}
         onClick={() => onSelect(bar.index)} />)}</div></div>
-    <div className="chart-axis"><span>帧 0 · I 橙 / P 绿 · 区间峰值</span><span>帧 {Math.max(0, analysis.frames.length - 1)}</span></div>
+    <div className="chart-axis"><span>帧 0 · 关键帧橙 / 其他绿 · 区间峰值</span><span>帧 {Math.max(0, analysis.frames.length - 1)}</span></div>
   </section>;
 }
 
@@ -2322,7 +2240,7 @@ function PlaybackControls({
   disabled?: boolean;
   onToggle: () => void;
   onFrame: (frame: number) => void;
-  onFps: (fps: number) => void;
+  onFps?: (fps: number) => void;
 }) {
   return (
     <div className="playback">
@@ -2341,7 +2259,7 @@ function PlaybackControls({
         aria-label="帧位置"
       />
       <label className="fps-control">
-        <input type="number" min="1" max="120" value={fps} onChange={(event) => onFps(Math.max(1, Number(event.target.value)))} />
+        <input type="number" min="1" max="120" step="any" value={fps} readOnly={!onFps} aria-label="帧率" onChange={(event) => onFps?.(Math.max(1, Math.min(120, Number(event.target.value))))} />
         fps
       </label>
     </div>

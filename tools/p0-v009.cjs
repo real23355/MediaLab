@@ -8,17 +8,23 @@ app.whenReady().then(async()=>{
  await run('window.__updates=[]; window.desktop.onProgress(p=>window.__updates.push(p)); void 0;');
  const results=[];
  const tenbit=spawnSync(ffmpeg,['-v','error','-f','lavfi','-i','testsrc2=size=64x64:rate=25','-frames:v','6','-pix_fmt','yuv420p10le','-c:v','libx265','-preset','ultrafast','-x265-params','log-level=error:pools=1:bframes=0','-y',path.join(fixtures,'native10.h265')],{windowsHide:true});assert.equal(tenbit.status,0,tenbit.stderr.toString());
- for(const name of ['left.h264','rtos_ch0_before.h265','rtos_ch0.h265','native10.h265']){
-  const input=path.join(fixtures,name),kind=name.endsWith('h264')?'h264':'h265',index=name==='native10.h265'?4:name.endsWith('h264')?20:120;
+ for(const [name,index] of [['left.h264',20],['rtos_ch0_before.h265',120],['rtos_ch0.h265',120],['native10.h265',4],['right.h265',1]]){
+  const input=path.join(fixtures,name),kind=name.endsWith('h264')?'h264':'h265';
   const metadata=await run(`window.desktop.probeStream(${JSON.stringify(input)},${JSON.stringify(kind)})`);
+  const displayIndex=metadata.frames[index].decodeIndex;
+  assert.ok(displayIndex >= 0);
+  if(name==='right.h265') assert.notEqual(displayIndex,index);
   const frame=await run(`window.desktop.extractFrame(${JSON.stringify(input)},${JSON.stringify(kind)},${index},${metadata.width},${metadata.height},${JSON.stringify(metadata.pixelFormat)},'exact-test')`);
-  const reference=spawnSync(ffmpeg,['-v','error','-f',kind==='h265'?'hevc':'h264','-i',input,'-vf',`select=eq(n\\,${index})`,'-frames:v','1','-pix_fmt',metadata.pixelFormat,'-f','rawvideo','pipe:1'],{maxBuffer:80*1024*1024,windowsHide:true});
-  assert.equal(reference.status,0,reference.stderr.toString());assert.deepEqual(Buffer.from(frame.bytes),reference.stdout,'native frame must be byte exact');
-  assert.equal(Buffer.from(frame.png).subarray(1,4).toString(),'PNG');results.push({name,index,pixelFormat:metadata.pixelFormat,bytes:reference.stdout.length,byteExact:true});
+  const reference=spawnSync(ffmpeg,['-v','error','-flags2','+showall','-f',kind==='h265'?'hevc':'h264','-i',input,'-vf',`select=eq(n\\,${displayIndex})`,'-frames:v','1','-pix_fmt',metadata.pixelFormat,'-f','rawvideo','pipe:1'],{maxBuffer:80*1024*1024,windowsHide:true});
+  assert.equal(reference.status,0,reference.stderr.toString());
+  const output=Buffer.from(frame.bytes);
+  assert.ok(output.equals(reference.stdout),`${name} #${index} (display #${displayIndex}) must be byte exact (got ${output.length}, expected ${reference.stdout.length})`);
+  assert.equal(Buffer.from(frame.png).subarray(1,4).toString(),'PNG');results.push({name,index,displayIndex,pixelFormat:metadata.pixelFormat,bytes:reference.stdout.length,byteExact:true});
+  console.log('Byte-exact frame:',name,index,displayIndex);
  }
  const file=path.join(fixtures,'rtos_ch0.h265');
  await run(`(async()=>{await receiveInfos([await window.desktop.fileInfo(${JSON.stringify(file)})]);await parsePendingFiles();})()`);
- await run(`state.streams.push({...state.streams[0],id:'right-test',fps:24});state.leftId=state.streams[0].id;state.rightId='right-test';state.compareMode=true;renderStreamCompare();state.alignment='frame';state.frameOffset=3;seekCompareVideo('left',1,true);`);
+ await run(`(async()=>{state.streams.push({...state.streams[0],id:'right-test',fps:24});state.leftId=state.streams[0].id;state.rightId='right-test';state.compareMode=true;renderStreamCompare();await Promise.all([...document.querySelectorAll('#stream-compare video')].map(v=>v.readyState>=1?null:new Promise((ok,fail)=>{v.addEventListener('loadedmetadata',ok,{once:true});v.addEventListener('error',()=>fail(Error('proxy metadata unavailable')),{once:true});})));state.alignment='frame';state.frameOffset=3;seekCompareVideo('left',1,true);})()`);
  const aligned=await run(`({right:document.querySelector('#stream-compare [data-side="right"] video').currentTime,target:alignedTime('left',1),back:alignedTime('right',33/24)})`);
  assert.ok(Math.abs(aligned.right-33/24)<.01);assert.equal(aligned.target,33/24);assert.equal(aligned.back,1);
  await run(`document.querySelector('#stream-compare .detail-chart').open=true;document.querySelector('#stream-compare .detail-chart [data-zoom=".5"]').click();`);

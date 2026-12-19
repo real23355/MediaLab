@@ -148,6 +148,8 @@ function returnHome() {
   state.alignment = "time";
   state.frameOffset = 0;
   closeOriginalFrame?.();
+  frameStills.clear();
+  originalFrames.clear();
   state.compareRenderToken += 1;
   state.renderToken += 1;
   $$("#file-tabs, #stream-file-tabs, #frame-chart, #frame-rows, #image-compare").forEach(element => { element.innerHTML = ""; });
@@ -180,7 +182,7 @@ async function receiveInfos(infos) {
     toast("请不要同时拖入图片与视频；请先建立一种媒体类型的工作区。");
     return;
   }
-  const workspaceKind = currentWorkspaceKind();
+  const workspaceKind = currentWorkspaceKind() ?? (state.pending.length ? (isVideoKind(state.pending[0].kind) ? "video" : "image") : null);
   if (workspaceKind && workspaceKind !== incomingKind) {
     toast(workspaceKind === "image"
       ? "当前工作区为图片对比模式，只能添加图片类文件"
@@ -284,29 +286,46 @@ function renderPendingList() {
     <div class="pending-row" data-id="${escapeHtml(file.id)}">
       <span class="file-icon">${String(index + 1).padStart(2, "0")}</span>
       <div><strong title="${escapeHtml(file.path)}">${escapeHtml(file.name)}</strong>
-      <small>${M.formatBytes(file.size)}</small></div>
-      <label><span>解析选项</span>
-        <select>${options.map(([value, label]) =>
+      <small>${M.formatBytes(file.size)}</small>
+      ${file.importError ? `<small class="pending-error">${escapeHtml(file.importError)}</small>` : ""}</div>
+      <div class="pending-controls"><label><span>解析选项</span>
+        <select ${$("#parse-files").disabled ? "disabled" : ""}>${options.map(([value, label]) =>
           `<option value="${value}" ${file.kind === value ? "selected" : ""}>${label}</option>`
-        ).join("")}</select>
-      </label>
+        ).join("")}</select></label>
+        <button type="button" class="remove-pending" aria-label="移除 ${escapeHtml(file.name)}" ${$("#parse-files").disabled ? "disabled" : ""}>移除</button>
+      </div>
     </div>
   `).join("");
   $$("#pending-list .pending-row").forEach((row) => {
     row.querySelector("select").addEventListener("change", (event) => {
       const entry = state.pending.find((file) => file.id === row.dataset.id);
-      if (entry) entry.kind = event.target.value;
+      if (entry) {
+        entry.kind = event.target.value;
+        entry.importError = "";
+        renderPendingList();
+      }
+    });
+    row.querySelector(".remove-pending")?.addEventListener("click", () => {
+      state.pending = state.pending.filter(file => file.id !== row.dataset.id);
+      renderPendingList();
+      if (!state.pending.length) {
+        if (state.docs.length || state.streams.length) show($("#type-screen"), false);
+        else returnHome();
+      }
     });
   });
-  $("#parse-files").textContent = `开始解析 ${state.pending.length} 个文件`;
+  $("#parse-files").textContent = $("#parse-files").disabled ? "正在解析…" : `开始解析 ${state.pending.length} 个文件`;
 }
 
 $("#parse-files").addEventListener("click", parsePendingFiles);
 
 async function parsePendingFiles() {
+  const button = $("#parse-files");
+  if (button.disabled || !state.pending.length) return;
   const sessionToken = state.sessionToken;
-  const streamFiles = state.pending.filter((file) => file.kind === "h264" || file.kind === "h265");
-  if (streamFiles.length && streamFiles.length !== state.pending.length) {
+  const files = [...state.pending];
+  const streamFiles = files.filter((file) => file.kind === "h264" || file.kind === "h265");
+  if (streamFiles.length && streamFiles.length !== files.length) {
     toast("同一批次不能混合图片与视频文件。");
     return;
   }
@@ -318,9 +337,8 @@ async function parsePendingFiles() {
       : "当前工作区为视频对比模式，只能添加 H.264/H.265 视频文件");
     return;
   }
-  const button = $("#parse-files");
   button.disabled = true;
-  button.textContent = "正在解析…";
+  renderPendingList();
   try {
     await resetSessionPromise;
     if (sessionToken !== state.sessionToken) return;
@@ -331,48 +349,65 @@ async function parsePendingFiles() {
       show($("#stream-workspace"), true);
       $("#workspace").classList.remove("image-mode");
       $("#workspace").classList.add("stream-mode");
-      const streams = [];
       for (const [index, file] of streamFiles.entries()) {
         activeParseJob = { id: `${sessionToken}-${file.id}`, epoch: sessionToken, index, count: streamFiles.length, name: file.name, started: performance.now() };
         renderParseProgress({ jobId: activeParseJob.id, phase: "准备读取文件", percent: 0 });
-        streams.push(await createStreamDocument(file, file.kind, activeParseJob.id, sessionToken));
+        await createStreamDocument(file, file.kind, activeParseJob.id, sessionToken, index === 0);
         if (sessionToken !== state.sessionToken) return;
       }
       state.pending = [];
       ensureCompareSelection(state.streams);
       renderStreamTabs();
-      activateStreamDocument(streams[0]);
       show($("#compare-mode"), state.streams.length >= 2);
-      if (state.compareMode) renderStreamCompare();
+      if (state.compareMode && !$("#stream-compare video")) renderStreamCompare();
       return;
     }
-    const docs = [];
-    for (const file of state.pending) {
-      if (file.kind === "yuv") docs.push(await createYuvDocument(file));
-      else if (file.kind === "raw") docs.push(await createRawDocument(file));
-      else if (file.kind === "heic") docs.push(await createHeicDocument(file));
-      else if (file.kind === "image") docs.push(await createImageDocument(file));
+    let committed = 0;
+    let firstPreview;
+    for (const [index, file] of files.entries()) {
+      file.importError = "";
+      renderPendingList();
+      activeParseJob = { id: `image-${sessionToken}-${file.id}`, epoch: sessionToken, index, count: files.length, name: file.name, started: performance.now() };
+      renderParseProgress({ jobId: activeParseJob.id, phase: "正在解析图片", percent: 0 });
+      let doc;
+      try {
+        if (file.kind === "yuv") doc = await createYuvDocument(file);
+        else if (file.kind === "raw") doc = await createRawDocument(file);
+        else if (file.kind === "heic") doc = await createHeicDocument(file);
+        else doc = await createImageDocument(file);
+      } catch (error) {
+        if (sessionToken !== state.sessionToken) return;
+        file.importError = error.code === "RAW_CONFIG_CANCELLED"
+          ? "已跳过 RAW 参数输入，可再次尝试。"
+          : `未能打开：${error.message}`;
+        renderPendingList();
+        continue;
+      }
       if (sessionToken !== state.sessionToken) {
-        docs.forEach((doc) => {
-          if ((doc.kind === "heic" || doc.kind === "image") && doc.url) URL.revokeObjectURL(doc.url);
-        });
+        if (doc.url) URL.revokeObjectURL(doc.url);
         return;
       }
+      state.pending = state.pending.filter(item => item.id !== file.id);
+      state.docs.push(doc);
+      committed++;
+      const shouldPreview = !state.activeDocId;
+      if (shouldPreview) state.activeDocId = doc.id;
+      show($("#type-screen"), state.pending.length > 0);
+      show($("#workspace"), true);
+      show($("#image-layout"), true);
+      show($("#stream-workspace"), false);
+      $("#workspace").classList.remove("stream-mode");
+      $("#workspace").classList.add("image-mode");
+      ensureCompareSelection(state.docs);
+      show($("#compare-mode"), state.docs.length >= 2);
+      renderFileTabs();
+      renderPendingList();
+      if (shouldPreview) firstPreview = showActiveDocument();
     }
-    state.docs.push(...docs);
-    state.activeDocId = docs[0]?.id || "";
-    state.pending = [];
-    show($("#type-screen"), false);
-    show($("#workspace"), true);
-    show($("#image-layout"), true);
-    show($("#stream-workspace"), false);
-    $("#workspace").classList.remove("stream-mode");
-    $("#workspace").classList.add("image-mode");
-    ensureCompareSelection(state.docs);
-    show($("#compare-mode"), state.docs.length >= 2);
-    renderFileTabs();
-    if (state.compareMode) await renderImageCompare();
-    else await showActiveDocument();
+    await firstPreview;
+    if (sessionToken !== state.sessionToken) return;
+    const unsuccessful = files.length - committed;
+    if (unsuccessful) toast(`已打开 ${committed} 张图片，另有 ${unsuccessful} 张待处理。可在列表中查看原因、重试或移除。`);
   } catch (error) {
     if (sessionToken === state.sessionToken) toast(error.code==="RAW_CONFIG_CANCELLED" ? "已取消 RAW 参数设置。文件仍在待解析列表中，准备好后可以再次尝试。" : `暂时没能打开文件：${error.message}`);
   } finally {
@@ -380,12 +415,13 @@ async function parsePendingFiles() {
       activeParseJob = null;
       show($("#parse-progress"), false);
       button.disabled = false;
-      button.textContent = "开始解析";
+      renderPendingList();
     }
   }
 }
 
 async function createYuvDocument(file) {
+  if (!file.size) throw new Error("YUV 文件为空");
   const sampleLength = Math.min(file.size, 32 * 1024 * 1024);
   const sample = await window.MLJobs.read(file, 0, sampleLength);
   const candidates = await window.MLJobs.run({action:"detect-yuv",bytes:sample,size:file.size,name:file.name},file.name);
@@ -468,7 +504,7 @@ async function createHeicDocument(file) {
     : new Uint8Array(decoded.bytes);
   const blob = new Blob([pngBytes], { type: "image/png" });
   const url = URL.createObjectURL(blob);
-  const size = await loadImageSize(url);
+  const size = await loadImageSize(url).catch(error => { URL.revokeObjectURL(url); throw error; });
   return {
     id: file.id,
     kind: "heic",
@@ -489,7 +525,7 @@ async function createImageDocument(file) {
     : extension === "webp" ? "image/webp"
       : extension === "bmp" ? "image/bmp" : "image/jpeg";
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-  const size = await loadImageSize(url);
+  const size = await loadImageSize(url).catch(error => { URL.revokeObjectURL(url); throw error; });
   return { id: file.id, kind: "image", file, url, ...size, zoom: null, fitMode: true };
 }
 
@@ -507,7 +543,7 @@ function loadImageSize(url) {
   return new Promise((resolve, reject) => {
     const image = new Image();
     image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
-    image.onerror = () => reject(new Error("转换后的 HEIC 图像无法显示"));
+    image.onerror = () => reject(new Error("无法显示这张图片，请确认文件完整且格式正确。"));
     image.src = url;
   });
 }
@@ -560,6 +596,8 @@ function renderFileTabs() {
 async function showActiveDocument() {
   const doc = activeDocument();
   if (!doc) return;
+  state.renderToken++;
+  window.MLJobs.cancelRender("viewer");
   $("#file-summary").innerHTML = fileMarkup(
     doc.file,
     doc.kind === "yuv" ? "YUV / SYUV" : doc.kind === "raw" ? "Bayer RAW" : doc.kind === "heic" ? "HEIC" : "RGB 图片"
@@ -906,20 +944,24 @@ function syncYuvControls() {
   `;
 }
 
-async function loadYuvFrameData(doc) {
+async function loadYuvFrameData(doc, signal) {
   const config = doc.config;
-  const key = `${config.dataOffset || 0}:${doc.frame}:${config.frameBytes}`;
+  const frame = doc.frame;
+  const key = `${config.dataOffset || 0}:${frame}:${config.frameBytes}`;
   if (doc.yuvFrameKey === key && doc.yuvFrameData?.byteLength === config.frameBytes) {
     return doc.yuvFrameData;
   }
   const raw = await window.MLJobs.read(
     doc.file,
-    (config.dataOffset || 0) + doc.frame * config.frameBytes,
-    config.frameBytes
+    (config.dataOffset || 0) + frame * config.frameBytes,
+    config.frameBytes,
+    signal
   );
   if (raw.byteLength < config.frameBytes) throw new Error("文件长度不足一帧");
-  doc.yuvFrameKey = key;
-  doc.yuvFrameData = raw;
+  if (doc.frame === frame && doc.config === config) {
+    doc.yuvFrameKey = key;
+    doc.yuvFrameData = raw;
+  }
   return raw;
 }
 
@@ -950,24 +992,21 @@ async function renderYuvFrame() {
   if (!doc || doc.kind !== "yuv") return;
   const config = doc.config;
   doc.frame = Math.max(0, Math.min(doc.frame, config.frameCount - 1));
+  const mode = doc.displayMode || "rgb";
   try {
-    const raw = await loadYuvFrameData(doc);
-    if (token !== state.renderToken) return;
-    const mode = doc.displayMode || "rgb";
-    const size = M.displaySize(config.width, config.height, config.format, mode);
-    const image = await window.MLJobs.run({action:"render-yuv",bytes:raw,config,mode},doc.file.name);
-    if (token !== state.renderToken) return;
     const canvas = $("#yuv-canvas");
-    canvas.width = size.width;
-    canvas.height = size.height;
-    canvas.getContext("2d", { alpha: false }).putImageData(image, 0, 0);
+    const image = await window.MLJobs.render("viewer", async signal => ({
+      action: "render-yuv", bytes: await loadYuvFrameData(doc, signal), config, mode, previewCanvas: canvas
+    }), doc.file.name);
+    if (token !== state.renderToken) return;
+    if (image) paintWorkerPreview(canvas, image);
     if (doc.zoom == null || doc.fitMode) fitImage("yuv");
     else applyImageZoom("yuv");
     $("#yuv-slider").value = doc.frame;
     $("#yuv-counter").textContent = `帧 ${doc.frame + 1} / ${config.frameCount}`;
     $("#yuv-time").textContent = M.formatTime(doc.frame / Math.max(1, doc.fps));
   } catch (error) {
-    toast(`YUV 画面读取失败：${error.message}`);
+    if (token === state.renderToken && error.name !== "AbortError") toast(`YUV 画面读取失败：${error.message}`);
   }
 }
 
@@ -1053,7 +1092,9 @@ function startYuv() {
   if (!doc || doc.kind !== "yuv") return;
   doc.playing = true;
   $("#yuv-play").textContent = "Ⅱ";
+  let rendering = false;
   state.yuvTimer = setInterval(async () => {
+    if (rendering) return;
     const current = activeDocument();
     if (!current || current.id !== doc.id || current.kind !== "yuv"
       || current.frame >= current.config.frameCount - 1) {
@@ -1061,7 +1102,9 @@ function startYuv() {
       return;
     }
     current.frame += 1;
-    await renderYuvFrame();
+    rendering = true;
+    try { await renderYuvFrame(); }
+    finally { rendering = false; }
   }, 1000 / Math.max(1, doc.fps));
 }
 
@@ -1074,20 +1117,9 @@ function stopYuv() {
   state.yuvTimer = null;
 }
 
-function populateRawOptions() {
-  $("#raw-bayer").innerHTML = R.BAYER_PATTERNS.map((pattern) => `<option>${pattern}</option>`).join("");
-  $("#raw-packing").innerHTML = R.RAW_PACKINGS.map((packing) => `<option value="${packing.value}">${packing.label}</option>`).join("");
-}
-
 function syncRawControls() {
   const doc = activeDocument();
   if (!doc || doc.kind !== "raw") return;
-  populateRawOptions();
-  $("#raw-width").value = doc.config.width;
-  $("#raw-height").value = doc.config.height;
-  $("#raw-bit-depth").value = doc.config.bitDepth;
-  $("#raw-bayer").value = doc.config.bayer;
-  $("#raw-packing").value = doc.config.packing;
   $("#raw-mode").value = doc.mode;
   $("#raw-auto-stretch").checked = doc.autoStretch;
   $("#raw-black").value = doc.blackLevel;
@@ -1095,7 +1127,7 @@ function syncRawControls() {
   const packing = R.RAW_PACKINGS.find((item) => item.value === doc.config.packing)?.label || doc.config.packing;
   $("#raw-info").textContent = `${doc.config.width} × ${doc.config.height} · ${doc.mode === "rgb" ? "Demosaic RGB" : "Grayscale"}`;
   $("#raw-detected").innerHTML = `
-    <span>检测结果</span>
+    <span>当前参数</span>
     <strong>${doc.config.width} × ${doc.config.height} · ${doc.config.bayer} · ${doc.config.bitDepth} bit</strong>
     <small>${packing} · ${M.formatBytes(doc.config.frameBytes)}</small>
     <small>数据范围 ${doc.levels.min}–${doc.levels.max} · 拉伸 ${doc.levels.low}–${doc.levels.high}</small>
@@ -1104,53 +1136,63 @@ function syncRawControls() {
   updateViewerStatus("raw");
 }
 
+function paintWorkerPreview(canvas, image) {
+  if (canvas.width !== image.width) canvas.width = image.width;
+  if (canvas.height !== image.height) canvas.height = image.height;
+  canvas.getContext("2d", { alpha: false }).putImageData(image, 0, 0);
+}
+
 async function renderRawFrame() {
   const token = ++state.renderToken;
   const doc = activeDocument();
   if (!doc || doc.kind !== "raw") return;
+  const canvas = $("#raw-canvas");
+  const task = { action: "render-raw", ...doc, previewCanvas: canvas };
   try {
-    const image = await window.MLJobs.run({action:"render-raw",...doc},doc.file.name);
+    const image = await window.MLJobs.render("viewer", () => task, doc.file.name);
     if (token !== state.renderToken) return;
-    const canvas = $("#raw-canvas");
-    canvas.width = doc.config.width;
-    canvas.height = doc.config.height;
-    canvas.getContext("2d", { alpha: false }).putImageData(image, 0, 0);
+    if (image) paintWorkerPreview(canvas, image);
     syncRawControls();
     if (doc.zoom == null || doc.fitMode) fitImage("raw");
     else applyImageZoom("raw");
   } catch (error) {
-    toast(`RAW 预览失败：${error.message}`);
+    if (token === state.renderToken && error.name !== "AbortError") toast(`RAW 预览失败：${error.message}`);
   }
 }
 
-async function changeRawConfig() {
-  const doc = activeDocument();
-  if (!doc || doc.kind !== "raw") return;
-  const next = {
-    ...doc.config,
-    width: Math.max(1, Number($("#raw-width").value) || 1),
-    height: Math.max(1, Number($("#raw-height").value) || 1),
-    bitDepth: Math.max(1, Number($("#raw-bit-depth").value) || 10),
-    bayer: $("#raw-bayer").value,
-    packing: $("#raw-packing").value,
-    reason: "手动调整"
-  };
-  next.frameBytes = R.frameBytes(next.width, next.height, next.bitDepth, next.packing);
+const rawConfigurationTasks = new WeakSet();
+
+async function reconfigureRawDocument(doc, button) {
+  if (!doc || doc.kind !== "raw" || rawConfigurationTasks.has(doc) ||
+      pendingRawConfig || $("#parse-files").disabled) return;
+  rawConfigurationTasks.add(doc);
+  button.disabled = true;
+  const epoch = state.sessionToken;
+  const isCurrent = () => epoch === state.sessionToken && state.docs.includes(doc);
   try {
-    const {values,levels}=await window.MLJobs.run({action:"parse-raw",bytes:doc.bytes,config:next,name:doc.file.name},doc.file.name);
-    doc.config = next;
-    doc.values = values;
-    doc.levels = levels;
-    doc.pixel = { x: 0, y: 0 };
-    await renderRawFrame();
+    const config = await requestRawConfig(doc.file, doc.config, "", true);
+    if (!config || !isCurrent()) return;
+    const dimensionsChanged = config.width !== doc.config.width || config.height !== doc.config.height;
+    const decodeNeeded = dimensionsChanged || config.bitDepth !== doc.config.bitDepth || config.packing !== doc.config.packing;
+    if (!decodeNeeded && config.bayer === doc.config.bayer) return;
+    const { values, levels } = decodeNeeded ? await window.MLJobs.run({
+      action: "parse-raw", bytes: doc.bytes, config, name: doc.file.name
+    }, doc.file.name) : doc;
+    if (!isCurrent()) return;
+    Object.assign(doc, { config, values, levels, pixel: { x: 0, y: 0 } });
+    if (dimensionsChanged) doc.fitMode = true;
+    if (state.compareMode && (doc.id === state.leftId || doc.id === state.rightId)) await renderImageCompare();
+    else if (activeDocument() === doc) await renderRawFrame();
   } catch (error) {
-    toast(error.message);
-    syncRawControls();
+    if (isCurrent()) toast(`RAW 参数未应用：${error.message}`);
+  } finally {
+    rawConfigurationTasks.delete(doc);
+    button.disabled = false;
   }
 }
 
-["#raw-width", "#raw-height", "#raw-bit-depth", "#raw-bayer", "#raw-packing"].forEach((selector) => {
-  $(selector).addEventListener("change", changeRawConfig);
+$("#raw-reconfigure").addEventListener("click", (event) => {
+  void reconfigureRawDocument(activeDocument(), event.currentTarget);
 });
 $("#raw-mode").addEventListener("change", async (event) => {
   const doc = activeDocument();
@@ -1199,20 +1241,25 @@ function compareFormat(doc) {
 async function renderImageCompare() {
   const container = $("#image-compare");
   const enabled = state.compareMode && state.docs.length >= 2;
+  const token = ++state.compareRenderToken;
+  window.MLJobs.cancelRender("compare-left");
+  window.MLJobs.cancelRender("compare-right");
   show(container, enabled);
   show($("#yuv-workspace"), !enabled && activeDocument()?.kind === "yuv");
   show($("#raw-workspace"), !enabled && activeDocument()?.kind === "raw");
-  show($("#heic-workspace"), !enabled && activeDocument()?.kind === "heic");
+  show($("#heic-workspace"), !enabled && ["heic", "image"].includes(activeDocument()?.kind));
   show($("#file-summary"), !enabled);
   if (!enabled) {
     if (activeDocument()) await showActiveDocument();
     return;
   }
+  stopYuv();
+  state.renderToken++;
+  window.MLJobs.cancelRender("viewer");
   ensureCompareSelection(state.docs);
   const left = compareDoc("left");
   const right = compareDoc("right");
   if (!left || !right) return;
-  const token = ++state.compareRenderToken;
   const cards = [["left", "Left", left], ["right", "Right", right]].map(([side, label, doc]) => {
     const size = compareDocSize(doc);
     const media = doc.kind === "heic" || doc.kind === "image"
@@ -1221,6 +1268,7 @@ async function renderImageCompare() {
     return `<section class="compare-side" data-side="${side}">
       <div class="compare-side-label"><b>${label}</b><span title="${escapeHtml(doc.file.name)}">${escapeHtml(doc.file.name)}</span><em>${escapeHtml(compareFormat(doc))}</em>
         ${doc.kind === "yuv" ? `<div class="compare-yuv-controls"><label class="display-mode-control">Display:<select class="compare-display-mode">${M.DISPLAY_MODES.map((item) => `<option value="${item.value}" ${item.value === (doc.displayMode || "rgb") ? "selected" : ""}>${item.label}</option>`).join("")}</select></label><label class="display-mode-control">Pixel Values:<select class="compare-pixel-values"><option value="auto" ${(doc.pixelValues || "auto") === "auto" ? "selected" : ""}>Auto</option><option value="off" ${doc.pixelValues === "off" ? "selected" : ""}>Off</option></select></label></div>` : ""}
+        ${doc.kind === "raw" ? `<button class="raw-reconfigure" type="button">重新配置 RAW</button>` : ""}
       </div>
       <div class="panel viewer image-viewer-panel compare-image-viewer">
         <div class="viewer-head"><strong>${label} Viewer</strong><span>${size.width} × ${size.height}</span><div class="zoom-toolbar">
@@ -1235,6 +1283,12 @@ async function renderImageCompare() {
   $("#sync-view").addEventListener("change", (event) => {
     state.syncView = event.target.checked;
     renderImageCompare();
+  });
+  $$("#image-compare .raw-reconfigure").forEach((button) => {
+    button.addEventListener("click", () => {
+      const side = button.closest(".compare-side").dataset.side;
+      void reconfigureRawDocument(compareDoc(side), button);
+    });
   });
   $$("#image-compare .compare-yuv-controls").forEach(controls=>{
     const doc=compareDoc(controls.closest(".compare-side").dataset.side);
@@ -1260,6 +1314,7 @@ async function renderImageCompare() {
   bindCompareImageControls("left");
   bindCompareImageControls("right");
   requestAnimationFrame(() => {
+    if (token !== state.compareRenderToken) return;
     fitCompareImage("left", false);
     fitCompareImage("right", false);
   });
@@ -1273,21 +1328,20 @@ async function renderCompareImage(side, doc, token) {
     surface.querySelector("img").src = doc.url;
     return;
   }
-  let image;
-  if (doc.kind === "yuv") {
-    const config = doc.config;
-    const raw = await loadYuvFrameData(doc);
+  const config = doc.config;
+  const mode = doc.kind === "yuv" ? doc.displayMode || "rgb" : doc.mode;
+  try {
+    const canvas = surface.querySelector("canvas");
+    const image = await window.MLJobs.render(`compare-${side}`, async signal => doc.kind === "yuv"
+      ? { action: "render-yuv", bytes: await loadYuvFrameData(doc, signal), config, mode, previewCanvas: canvas }
+      : { action: "render-raw", ...doc, config, mode, previewCanvas: canvas }, doc.file.name);
     if (token !== state.compareRenderToken) return;
-    image = await window.MLJobs.run({action:"render-yuv",bytes:raw,config,mode:doc.displayMode||"rgb"},doc.file.name);
-  } else {
-    image = await window.MLJobs.run({action:"render-raw",...doc},doc.file.name);
+    if (image) paintWorkerPreview(canvas, image);
+  } catch (error) {
+    if (token === state.compareRenderToken && error.name !== "AbortError") {
+      root.querySelector(".viewer-status").textContent = `预览失败：${error.message}`;
+    }
   }
-  if (token !== state.compareRenderToken) return;
-  const canvas = surface.querySelector("canvas");
-  const size = compareDocSize(doc);
-  canvas.width = size.width;
-  canvas.height = size.height;
-  canvas.getContext("2d", { alpha: false }).putImageData(image, 0, 0);
 }
 
 function compareElements(side) {
@@ -1448,32 +1502,44 @@ function notice(message, type = "working", stream = false) {
   show(element, Boolean(message));
 }
 
-async function createStreamDocument(file, kind, jobId, epoch = state.sessionToken) {
+async function createStreamDocument(file, kind, jobId, epoch = state.sessionToken, activate = true) {
   notice(`正在分析 ${file.name}…`, "working", true);
-  const analysis = await window.desktop.probeStream(file.path, kind, jobId);
+  const analysis = await window.desktop.probeStream(file.path, kind, jobId, true);
   if (epoch !== state.sessionToken) throw new Error("解析已取消");
   const doc = {
     id: file.id,
     kind,
     file,
     analysis,
-    fps: parseRate(analysis.rate) || 25,
+    fps: analysis.fps || parseRate(analysis.rate) || 25,
     decoder: "检测中",
     hardware: false,
     proxyUrl: "",
-    proxyError: ""
+    proxyError: "",
+    selectedFrame: 0
   };
+  if (Number.isInteger(analysis.decodedFrameCount)) {
+    doc.displayToFrame = new Int32Array(analysis.decodedFrameCount).fill(-1);
+    for (const frame of analysis.frames) {
+      if (frame.decodeIndex != null) doc.displayToFrame[frame.decodeIndex] = frame.index;
+    }
+  }
   state.streams.push(doc);
   ensureCompareSelection(state.streams);
-  renderStreamTabs();
-  activateStreamDocument(doc);
+  if (activate || !state.activeStreamId) activateStreamDocument(doc);
+  else renderStreamTabs();
   show($("#compare-mode"),state.streams.length>=2);
   try {
-    const result = await window.desktop.createProxy(file.path, kind, doc.fps, analysis.frames.length, jobId);
+    const result = await window.desktop.createProxy(file.path, kind, doc.fps, analysis.decodedFrameCount || analysis.frames.length, jobId);
     if (epoch !== state.sessionToken) throw new Error("解析已取消");
     doc.proxyUrl = typeof result === "string" ? result : result.url;
+    if (result.frameCount && analysis.decodedFrameCount && result.frameCount !== analysis.decodedFrameCount) {
+      doc.displayToFrame.fill(-1);
+      doc.proxyMappingMismatch = true;
+    }
     doc.decoder = typeof result === "string" ? "Software Decode" : result.decoder;
     doc.hardware = Boolean(result.hardware);
+    doc.remuxed = Boolean(result.remuxed);
     doc.encoder = result.encoder;
   } catch (error) {
     if (epoch !== state.sessionToken) throw error;
@@ -1481,19 +1547,23 @@ async function createStreamDocument(file, kind, jobId, epoch = state.sessionToke
     doc.proxyError = error.message;
   }
   notice("", "working", true);
-  if (state.activeStreamId===doc.id) activateStreamDocument(doc);
-  if (state.compareMode) renderStreamCompare();
+  if (state.activeStreamId === doc.id) {
+    state.stream.decoder = doc.decoder;
+    renderStreamSummary();
+    showStreamPreview(doc);
+  }
+  if (state.compareMode) refreshComparePreview(doc);
   return doc;
 }
 
 function activateStreamDocument(doc) {
-  if (!doc) return;
+  if (!doc || doc.id === state.activeStreamId && state.stream.analysis === doc.analysis) return;
   resetPlayback();
   state.activeStreamId = doc.id;
   state.streamFile = doc.file;
   state.stream.analysis = doc.analysis;
-  state.stream.page = 0;
-  state.stream.currentFrame = 0;
+  state.stream.currentFrame = doc.selectedFrame || 0;
+  state.stream.page = Math.floor(state.stream.currentFrame / PAGE_SIZE);
   state.stream.decoder = doc.decoder;
   state.stream.fps = doc.fps;
   $("#stream-summary").innerHTML = fileMarkup(doc.file, doc.kind === "h264" ? "H.264 / AVC" : "H.265 / HEVC");
@@ -1501,23 +1571,74 @@ function activateStreamDocument(doc) {
   renderFrameChart();
   renderFrameTable();
   updateCurrentFrameUi();
+  showStreamPreview(doc);
+  renderStreamTabs();
+}
+
+function previewLabel(doc) {
+  return doc.remuxed ? "免转码" : doc.hardware ? "GPU 硬解" : "软件解码";
+}
+
+function showStreamPreview(doc) {
   const video = $("#stream-video");
   const placeholder = $("#video-placeholder");
+  setPictureRatio(video, doc.analysis.width, doc.analysis.height);
   if (doc.proxyUrl) {
-    video.src = doc.proxyUrl;
-    video.load();
+    loadStreamPreview(video, doc);
     $("#proxy-status").textContent = `${doc.kind.toUpperCase()} | ${doc.analysis.width || "—"}×${doc.analysis.height || "—"} | ${doc.decoder}${doc.encoder ? ` → ${doc.encoder}` : ""}`;
-    $("#play-badge").textContent = doc.hardware ? "GPU 硬解" : "软件解码";
+    $("#play-badge").textContent = previewLabel(doc);
     $("#play-badge").className = `badge ready ${doc.hardware ? "hardware" : "software"}`;
     show(placeholder, false);
   } else {
-    $("#proxy-status").textContent = "播放代理生成失败";
-    $("#play-badge").textContent = "仅分析";
-    $("#play-badge").className = "badge error";
-    placeholder.innerHTML = `<b>逐帧分析仍可使用</b><span>${escapeHtml(doc.proxyError || "无法生成播放代理")}</span>`;
+    $("#proxy-status").textContent = doc.proxyError ? "播放代理生成失败" : "正在准备播放…";
+    $("#play-badge").textContent = doc.proxyError ? "仅分析" : "准备中";
+    $("#play-badge").className = doc.proxyError ? "badge error" : "badge waiting";
+    placeholder.innerHTML = `<b>${doc.proxyError ? "逐帧分析仍可使用" : "帧统计已就绪"}</b><span>${escapeHtml(doc.proxyError || "正在生成播放画面，可继续查看帧表或提取原始帧。")}</span>`;
     show(placeholder, true);
   }
-  renderStreamTabs();
+}
+
+function frameFromPreviewTime(doc, seconds) {
+  const ordinal = Math.max(0, Math.floor(seconds * doc.fps + 0.001));
+  return doc.displayToFrame
+    ? (doc.displayToFrame[Math.min(ordinal, doc.displayToFrame.length - 1)] ?? -1)
+    : Math.min(doc.analysis.frames.length - 1, ordinal);
+}
+
+function previewTimeForFrame(doc, index) {
+  if (doc.proxyMappingMismatch) return null;
+  const frame = doc.analysis.frames[index];
+  if (!frame || frame.decodeIndex === null) return null;
+  return (frame.decodeIndex ?? index) / doc.fps;
+}
+
+// MP4 timestamps and Chromium's microsecond seek clock can round opposite
+// ways. Seek just inside the frame, keeping frame/time alignment exact elsewhere.
+function nativeSeekTime(doc, seconds) {
+  return seconds === 0 ? 0 : seconds + Math.min(0.001, 0.1 / doc.fps);
+}
+
+function loadStreamPreview(video, doc) {
+  bindFrameStills(video, doc);
+  setPictureRatio(video, doc.analysis.width, doc.analysis.height);
+  video.onloadedmetadata = () => {
+    if (!video.isConnected) return;
+    setPictureRatio(video, video.videoWidth, video.videoHeight);
+    const seconds = previewTimeForFrame(doc, doc.selectedFrame || 0);
+    if (seconds != null && seconds > 0) video.currentTime = nativeSeekTime(doc, seconds);
+  };
+  video.src = doc.proxyUrl;
+  video.load();
+}
+
+function setPictureRatio(media, width, height) {
+  if (width > 0 && height > 0) media.closest(".video-picture")?.style.setProperty("--picture-ratio", String(width / height));
+}
+
+function streamFpsLabel(doc) {
+  const source = doc.analysis.frameRateSource;
+  const label = source === "sps" || source === "vps" ? "码流参数" : source === "ffprobe" ? "工具估算" : "默认估算";
+  return `${Number(doc.fps.toFixed(3))} fps · ${label}`;
 }
 
 function renderStreamTabs() {
@@ -1548,13 +1669,41 @@ function streamCompareDoc(side) {
   return state.streams.find((doc) => doc.id === id);
 }
 
+function compareVideoMeta(doc) {
+  const status = doc.proxyUrl ? previewLabel(doc) : doc.proxyError ? "仅分析" : "准备中";
+  return `${doc.analysis.width || "—"}×${doc.analysis.height || "—"} · ${doc.analysis.frames.length.toLocaleString("zh-CN")} 帧 · ${status} · ${streamFpsLabel(doc)}`;
+}
+
+function refreshComparePreview(doc) {
+  for (const side of ["left", "right"]) {
+    if (streamCompareDoc(side) !== doc) continue;
+    const card = $(`#stream-compare [data-side="${side}"]`);
+    if (!card || card.dataset.docId !== doc.id) continue;
+    card.querySelector(".compare-side-label em").textContent = `${doc.kind.toUpperCase()} · ${doc.decoder}`;
+    card.querySelector(".compare-meta-text").textContent = compareVideoMeta(doc);
+    const placeholder = card.querySelector(".compare-video-stage .placeholder");
+    if (doc.proxyUrl) {
+      placeholder?.remove();
+      loadStreamPreview(card.querySelector("video"), doc);
+    } else if (placeholder && doc.proxyError) {
+      placeholder.querySelector("span").textContent = doc.proxyError;
+    }
+  }
+}
+
 function renderStreamCompare() {
   const container = $("#stream-compare");
   const enabled = state.compareMode && state.streams.length >= 2;
   show(container, enabled);
   $("#stream-workspace").classList.toggle("comparing", enabled);
   $$("#stream-compare video").forEach((video) => video.pause());
-  if (!enabled) { container.innerHTML = ""; return; }
+  if (!enabled) {
+    container.innerHTML = "";
+    const doc = state.streams.find(d => d.id === state.activeStreamId);
+    const video = $("#stream-video");
+    if (doc && video.src && video.readyState >= 1) seekForPreview(video, doc, doc.selectedFrame || 0);
+    return;
+  }
   $("#stream-video").pause();
   ensureCompareSelection(state.streams);
   const left = streamCompareDoc("left");
@@ -1562,48 +1711,66 @@ function renderStreamCompare() {
   if (!left || !right) return;
   const cards = [["left", "Left", left], ["right", "Right", right]].map(([side, label, doc]) => {
     const count = doc.analysis.frames.length;
-    const badge = doc.hardware ? "GPU 硬解" : doc.proxyUrl ? "软件解码" : "仅分析";
-    return `<section class="panel compare-video-card" data-side="${side}">
+    return `<section class="panel compare-video-card" data-side="${side}" data-doc-id="${escapeHtml(doc.id)}">
       <div class="compare-side-label"><b>${label}</b><span title="${escapeHtml(doc.file.name)}">${escapeHtml(doc.file.name)}</span><em>${doc.kind.toUpperCase()} · ${escapeHtml(doc.decoder)}</em></div>
-      <div class="canvas-stage compare-video-stage"><video controls ${doc.proxyUrl ? `src="${escapeHtml(doc.proxyUrl)}"` : ""}></video><div class="current-frame-badge"><span>当前帧</span><strong>#0</strong><em>—</em></div>${doc.proxyUrl ? "" : `<div class="placeholder"><b>逐帧分析仍可使用</b><span>${escapeHtml(doc.proxyError || "播放代理不可用")}</span></div>`}</div>
-      <div class="compare-transport"><button data-action="prev">|←</button><button data-action="toggle">▶</button><button data-action="next">→|</button><span>00:00.000</span><input type="range" min="0" max="${Math.max(0, count - 1)}" value="0" /></div>
-      <div class="compare-video-meta">${doc.analysis.width || "—"}×${doc.analysis.height || "—"} · ${count.toLocaleString("zh-CN")} 帧 · ${badge}</div>
+      <div class="canvas-stage compare-video-stage"><div class="video-picture" style="--picture-ratio:${Number(doc.analysis.width)/Number(doc.analysis.height)||16/9}"><video controls></video><div class="current-frame-badge"><span>当前帧</span><strong>#0</strong><em>—</em></div>${doc.proxyUrl ? "" : `<div class="placeholder"><b>帧统计已就绪</b><span>${escapeHtml(doc.proxyError || "正在准备播放…")}</span></div>`}
+      <div class="compare-transport"><button data-action="prev" aria-label="上一帧">|←</button><button data-action="toggle" aria-label="播放或暂停">▶</button><button data-action="next" aria-label="下一帧">→|</button><span>00:00.000</span><input type="range" aria-label="定位帧" min="0" max="${Math.max(0, count - 1)}" value="0" /></div></div></div>
+      <div class="compare-video-meta"><span class="compare-meta-text">${compareVideoMeta(doc)}</span></div>
       <div class="video-divider" role="separator" aria-label="调整视频与帧大小区域高度" aria-orientation="horizontal" tabindex="0"></div>
       ${compareFrameChartMarkup(doc)}
     </section>`;
   }).join("");
   container.innerHTML = `<div class="compare-toolbar panel"><strong>Compare 视频对比</strong><button id="play-both" class="primary">▶ Play Both</button><button id="pause-both">Ⅱ Pause Both</button><label><input id="sync-playback" type="checkbox" ${state.syncPlayback ? "checked" : ""}/> Sync Playback</label></div><div class="compare-grid video-compare-grid">${cards}</div>`;
-  $("#sync-playback").addEventListener("change", (event) => { state.syncPlayback = event.target.checked; });
+  const setPlaybackRates = () => {
+    const videos = $$("#stream-compare video");
+    videos[0].playbackRate = 1;
+    const ratio = state.syncPlayback && state.alignment === "frame" ? left.fps / right.fps : 1;
+    videos[1].playbackRate = Math.max(0.25, Math.min(4, ratio));
+  };
+  $("#sync-playback").addEventListener("change", (event) => {
+    state.syncPlayback = event.target.checked;
+    setPlaybackRates();
+  });
   const align=document.createElement("span");align.className="alignment-controls";
   align.innerHTML=`<label>对齐<select id="compare-align"><option value="time">时间</option><option value="frame">帧号</option></select></label><label>右侧偏移（帧）<input id="compare-offset" type="number" value="${state.frameOffset}" /></label><small>右帧 = 左帧 + 偏移（帧号模式）</small>`;
   container.querySelector(".compare-toolbar").append(align);
   $("#compare-align").value=state.alignment;
-  const alignNow=()=>{state.alignment=$("#compare-align").value;state.frameOffset=Number($("#compare-offset").value)||0;const v=container.querySelector('[data-side="left"] video');seekCompareVideo("left",v.currentTime,true);};
+  const alignNow=()=>{state.alignment=$("#compare-align").value;state.frameOffset=Math.round(Number($("#compare-offset").value)||0);setPlaybackRates();seekCompareFrame("left",left.selectedFrame||0,true);};
   $("#compare-align").onchange=alignNow;$("#compare-offset").onchange=alignNow;
   $("#play-both").addEventListener("click", () => {
     const videos = $$("#stream-compare video");
-    if(state.syncPlayback)seekCompareVideo("left",videos[0].currentTime,true);
-    videos.forEach((video) => video.play().catch(() => undefined));
+    setPlaybackRates();
+    if(state.syncPlayback)seekCompareFrame("left",left.selectedFrame||0,true);
+    videos.forEach((video) => { if(video.src) void video.play().catch(() => undefined); });
   });
   $("#pause-both").addEventListener("click", () => $$("#stream-compare video").forEach((video) => video.pause()));
   bindCompareVideo("left", left);
   bindCompareVideo("right", right);
-  for(const side of ["left","right"]){const root=container.querySelector(`[data-side="${side}"]`);const doc=streamCompareDoc(side);addOriginalButton(root.querySelector(".compare-video-meta"),()=>{const v=root.querySelector("video");v.pause();return {doc,index:Math.min(doc.analysis.frames.length-1,Math.round(v.currentTime*doc.fps))};});attachFrameDetail(root,doc,i=>seekCompareVideo(side,i/doc.fps,true));}
+  for (const side of ["left", "right"]) {
+    const root = container.querySelector(`[data-side="${side}"]`);
+    const doc = streamCompareDoc(side);
+    addOriginalButton(root.querySelector(".compare-video-meta"), () => {
+      root.querySelector("video").pause();
+      return { doc, index: doc.selectedFrame || 0 };
+    });
+    attachFrameDetail(root, doc, i => seekCompareFrame(side, i, true));
+  }
+  setPlaybackRates();
   bindVideoDividers(container);
 }
 
 function compareFrameChartMarkup(doc) {
   const frames = doc.analysis.frames;
   const slots = Math.min(200, frames.length);
-  const max = frames.reduce((value, frame) => Math.max(value, frame.size), 1);
-  const min = frames.reduce((value, frame) => Math.min(value, frame.size), Infinity);
+  const max = Math.max(1, doc.analysis.maxFrameSize ?? frames.reduce((n, f) => Math.max(n, f.size), 0));
+  const min = doc.analysis.minFrameSize ?? frames.reduce((n, f) => Math.min(n, f.size), Infinity);
   const bars = Array.from({ length: slots }, (_, slot) => {
     const start = Math.floor(slot * frames.length / slots);
     const end = Math.floor((slot + 1) * frames.length / slots);
     const peak = frames.slice(start, end).reduce((a, b) => a.size > b.size ? a : b);
     return `<button data-frame="${peak.index}" data-start="${start}" data-end="${end}" class="${peak.key ? "iframe" : "pframe"}" style="height:${Math.max(3, peak.size / max * 100)}%" title="帧 ${peak.index} · ${M.formatBytes(peak.size)}${end - start > 1 ? '（区间峰值）' : ''}"></button>`;
   }).join("");
-  return `<section class="compare-frame-analysis"><div class="section-head"><h2>Frame Size <small class="chart-current"></small></h2><span class="frame-extrema">最大 ${M.formatBytes(max)} · 最小 ${M.formatBytes(Number.isFinite(min) ? min : 0)}</span></div><div class="chart-shell"><div class="y-axis">${[1,.5,0].map(tick => `<span style="bottom:${tick * 100}%">${M.formatBytes(max * tick)}</span>`).join("")}</div><div class="frame-chart">${bars}</div></div><div class="axis chart-axis"><span>帧 0 · I 橙 / P 绿 · 区间峰值</span><span>帧 ${Math.max(0, frames.length - 1)}</span></div></section>`;
+  return `<section class="compare-frame-analysis"><div class="section-head"><h2>Frame Size <small class="chart-current"></small></h2><span class="frame-extrema">最大 ${M.formatBytes(max)} · 最小 ${M.formatBytes(Number.isFinite(min) ? min : 0)}</span></div><div class="chart-shell"><div class="y-axis">${[1,.5,0].map(tick => `<span style="bottom:${tick * 100}%">${M.formatBytes(max * tick)}</span>`).join("")}</div><div class="frame-chart">${bars}</div></div><div class="axis chart-axis"><span>帧 0 · 关键帧橙 / 其他绿 · 区间峰值</span><span>帧 ${Math.max(0, frames.length - 1)}</span></div></section>`;
 }
 
 function bindVideoDividers(root) {
@@ -1638,75 +1805,88 @@ function bindCompareVideo(side, doc) {
   if (!root || !video) return;
   const slider = root.querySelector('input[type="range"]');
   const toggle = root.querySelector('[data-action="toggle"]');
-  const update = () => {
-    const frame = Math.max(0, Math.min(doc.analysis.frames.length - 1, Math.round(video.currentTime * doc.fps)));
+  const update = (seconds = video.currentTime, sync = true, selected = false) => {
+    if (video.still) seconds = video.still.seconds;
+    const frame = !selected && video.src && !video.seeking && video.readyState >= 2
+      ? frameFromPreviewTime(doc, seconds)
+      : (doc.selectedFrame || 0);
     const data = doc.analysis.frames[frame];
-    slider.value = frame;
-    root.querySelector(".compare-transport span").textContent = M.formatTime(frame / doc.fps);
-    root.querySelector(".current-frame-badge strong").textContent = `#${frame}`;
+    if (data) {
+      slider.value = frame;
+      doc.selectedFrame = frame;
+    }
+    root.querySelector(".compare-transport span").textContent = M.formatTime(seconds);
+    root.querySelector(".current-frame-badge strong").textContent = data ? `#${frame}` : "—";
     root.querySelector(".current-frame-badge em").textContent = data ? `${data.type} · ${M.formatBytes(data.size)}` : "—";
     root.querySelector(".chart-current").textContent = data ? `#${frame} · ${data.type} · ${M.formatBytes(data.size)}` : "";
     root.querySelectorAll(".frame-chart button").forEach(button => button.classList.toggle("active", frame >= Number(button.dataset.start) && frame < Number(button.dataset.end)));
-    if (state.activeStreamId === doc.id && state.stream.currentFrame !== frame) selectStreamFrame(frame, false);
+    if (data && state.activeStreamId === doc.id && state.stream.currentFrame !== frame) selectStreamFrame(frame, false);
     toggle.textContent = video.paused ? "▶" : "Ⅱ";
-    if (!state.syncPlayback || state.compareSyncGuard || video.paused) return;
-    const otherSide = side === "left" ? "right" : "left";
-    const other = $(`#stream-compare [data-side="${otherSide}"] video`);
-    const aligned = alignedTime(side,video.currentTime);
-    if (other && !other.paused && Math.abs(other.currentTime - aligned) > 0.1) {
-      state.compareSyncGuard = true;
-      other.currentTime = Math.max(0,Math.min(aligned, Number.isFinite(other.duration) ? other.duration : aligned));
-      queueMicrotask(() => { state.compareSyncGuard = false; });
+    if (!sync || side !== "left" || !state.syncPlayback || video.paused || video.seeking) return;
+    const other = $('#stream-compare [data-side="right"] video');
+    const right = streamCompareDoc("right");
+    const otherFrame = doc.analysis.hasBFrames || right?.analysis.hasBFrames
+      ? frame + state.frameOffset
+      : null;
+    const aligned = state.alignment === "frame" && otherFrame != null
+      ? previewTimeForFrame(right, otherFrame)
+      : alignedTime(side, seconds);
+    if (other && aligned != null && !other.paused && !other.seeking && Math.abs(other.currentTime - aligned) > 0.15) {
+      other.currentTime = Math.max(0, Math.min(aligned, Number.isFinite(other.duration) ? other.duration : aligned));
     }
   };
-  video.addEventListener("timeupdate", update);
-  video.addEventListener("play", update);
-  video.addEventListener("pause", update);
-  video.addEventListener("seeked", update);
-  const followFrame = () => {
+  for (const name of ["timeupdate", "play", "pause", "seeked"]) video.addEventListener(name, () => update());
+  const followFrame = (_now, metadata) => {
     if (!video.isConnected) return;
-    update();
+    if (!video.paused) update(metadata.mediaTime);
     video.requestVideoFrameCallback?.(followFrame);
   };
   video.requestVideoFrameCallback?.(followFrame);
-  root.querySelectorAll(".frame-chart button").forEach(button => button.addEventListener("click", () => seekCompareVideo(side, Number(button.dataset.frame) / doc.fps, true)));
+  root.querySelectorAll(".frame-chart button").forEach(button => button.addEventListener("click", () => seekCompareFrame(side, Number(button.dataset.frame), true)));
+  root.updateCompareFrame = () => update(video.currentTime, false, true);
   update();
-  toggle.addEventListener("click", () => video.paused ? video.play().catch(() => undefined) : video.pause());
+  if (doc.proxyUrl) loadStreamPreview(video, doc);
+  toggle.addEventListener("click", () => {
+    if (!video.src) return;
+    if (video.paused) void video.play().catch(() => undefined);
+    else video.pause();
+  });
   root.querySelector('[data-action="prev"]').addEventListener("click", () => stepCompareVideo(side, -1));
   root.querySelector('[data-action="next"]').addEventListener("click", () => stepCompareVideo(side, 1));
-  slider.addEventListener("input", () => seekCompareVideo(side, Number(slider.value) / doc.fps, true));
+  slider.addEventListener("input", () => seekCompareFrame(side, Number(slider.value), true));
+}
+
+function seekCompareFrame(side, index, sync) {
+  const doc = streamCompareDoc(side);
+  const root = $(`#stream-compare [data-side="${side}"]`);
+  const video = root?.querySelector("video");
+  if (!video || !doc.analysis.frames.length) return;
+  const frame = Math.max(0, Math.min(index, doc.analysis.frames.length - 1));
+  doc.selectedFrame = frame;
+  const seconds = previewTimeForFrame(doc, frame);
+  video.pause();
+  if (video.src && video.readyState >= 1 && seconds != null) seekForPreview(video, doc, frame);
+  if (video.src && seconds == null) toast("此帧没有可用的播放画面映射，仍可查看码流统计。");
+  root.updateCompareFrame?.();
+  if (sync && state.syncPlayback) {
+    const otherSide = side === "left" ? "right" : "left";
+    const other = streamCompareDoc(otherSide);
+    if (!other) return;
+    const otherIndex = state.alignment === "frame"
+      ? frame + (side === "left" ? state.frameOffset : -state.frameOffset)
+      : frameFromPreviewTime(other, alignedTime(side, seconds ?? frame / doc.fps));
+    if (otherIndex >= 0 || state.alignment === "frame") seekCompareFrame(otherSide, otherIndex, false);
+  }
 }
 
 function seekCompareVideo(side, seconds, sync) {
-  const video = $(`#stream-compare [data-side="${side}"] video`);
-  if (!video) return;
-  video.pause();
-  video.currentTime = Math.max(0, seconds);
-  if (sync && state.syncPlayback && !state.compareSyncGuard) {
-    state.compareSyncGuard = true;
-    const other = side === "left" ? "right" : "left";
-    const otherVideo = $(`#stream-compare [data-side="${other}"] video`);
-    if (otherVideo) {
-      otherVideo.pause();
-      otherVideo.currentTime = Math.max(0, alignedTime(side,seconds));
-    }
-    queueMicrotask(() => { state.compareSyncGuard = false; });
-  }
+  const doc = streamCompareDoc(side);
+  if (doc) seekCompareFrame(side, Math.round(seconds * doc.fps), sync);
 }
 
 function stepCompareVideo(side, delta) {
   const doc = streamCompareDoc(side);
-  const video = $(`#stream-compare [data-side="${side}"] video`);
-  if (!doc || !video) return;
-  seekCompareVideo(side, video.currentTime + delta / doc.fps, false);
-  if (state.syncPlayback) {
-    const other = side === "left" ? "right" : "left";
-    const otherDoc = streamCompareDoc(other);
-    if (otherDoc) {
-      const otherVideo = $(`#stream-compare [data-side="${other}"] video`);
-      if (otherVideo) seekCompareVideo(other, alignedTime(side,video.currentTime), false);
-    }
-  }
+  if (doc) seekCompareFrame(side, (doc.selectedFrame || 0) + delta, true);
 }
 
 function parseRate(rate) {
@@ -1719,15 +1899,16 @@ function renderStreamSummary() {
   const analysis = state.stream.analysis;
   const frames = analysis.frames;
   const duration = frames.length / state.stream.fps;
-  const bitrate = duration ? (analysis.size * 8) / duration : 0;
-  const keyframes = frames.filter((frame) => frame.key).length;
-  const average = frames.length ? frames.reduce((sum, frame) => sum + frame.size, 0) / frames.length : 0;
-  const max = frames.length ? Math.max(...frames.map((frame) => frame.size)) : 0;
-  const min = frames.length ? Math.min(...frames.map((frame) => frame.size)) : 0;
+  const bitrate = duration ? ((analysis.indexedBytes ?? analysis.size) * 8) / duration : 0;
+  const doc = state.streams.find(item => item.id === state.activeStreamId);
+  const keyframes = analysis.keyframes ?? frames.reduce((n, frame) => n + Number(frame.key), 0);
+  const average = analysis.averageFrameSize ?? frames.reduce((sum, frame) => sum + frame.size, 0) / Math.max(1, frames.length);
+  const max = analysis.maxFrameSize ?? frames.reduce((value, frame) => Math.max(value, frame.size), 0);
+  const min = analysis.minFrameSize ?? (frames.length ? frames.reduce((value, frame) => Math.min(value, frame.size), Infinity) : 0);
   $("#stream-metrics").innerHTML = [
     ["分辨率", analysis.width ? `${analysis.width} × ${analysis.height}` : "未读出"],
     ["编码帧", frames.length.toLocaleString("zh-CN")],
-    ["I 帧", keyframes.toLocaleString("zh-CN")],
+    ["关键帧", keyframes.toLocaleString("zh-CN")],
     ["最大帧", M.formatBytes(max)],
     ["最小帧", M.formatBytes(min)],
     ["估算时长", M.formatTime(duration)]
@@ -1738,12 +1919,14 @@ function renderStreamSummary() {
     ["Level", analysis.level ?? "—"],
     ["像素格式", analysis.pixelFormat],
     ["实际解码器", state.stream.decoder],
-    ["帧率", `${state.stream.fps.toFixed(3)} fps`],
+    ["帧率", doc ? streamFpsLabel(doc) : `${state.stream.fps.toFixed(3)} fps`],
+    ["帧大小口径", "Annex-B 访问单元 · 含起始码及归属的非图像 NAL"],
+    ["原始帧映射", analysis.matchedFrames == null ? "—" : `${analysis.matchedFrames}/${frames.length} 帧${doc?.proxyMappingMismatch ? " · 播放代理帧数不同" : ""}`],
     ["平均帧大小", M.formatBytes(average)],
     ["最大帧大小", M.formatBytes(max)],
     ["最小帧大小", M.formatBytes(min)],
     ["估算码率", bitrate ? `${(bitrate / 1_000_000).toFixed(2)} Mbps` : "—"]
-  ].map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("");
+  ].map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHtml(value)}</dd></div>`).join("");
 }
 
 function renderFrameChart() {
@@ -1815,6 +1998,8 @@ function selectStreamFrame(frame, seek) {
   const frames = state.stream.analysis?.frames || [];
   if (!frames.length) return;
   const target = Math.max(0, Math.min(frame, frames.length - 1));
+  const doc = state.streams.find(item => item.id === state.activeStreamId);
+  if (doc) doc.selectedFrame = target;
   state.stream.currentFrame = target;
   const targetPage = Math.floor(target / PAGE_SIZE);
   if (state.stream.page !== targetPage) {
@@ -1825,15 +2010,17 @@ function selectStreamFrame(frame, seek) {
   if (!seek) return;
   if (state.compareMode) {
     const side = state.activeStreamId === state.leftId ? "left" : state.activeStreamId === state.rightId ? "right" : null;
-    if (side) { seekCompareVideo(side, target / state.stream.fps, true); return; }
+    if (side) { seekCompareFrame(side, target, true); return; }
   }
   const video = $("#stream-video");
   if (!video.src) {
-    toast("播放代理仍在生成；当前帧选择已记录。");
+    toast(doc?.proxyError ? "播放代理不可用，仍可查看原始解码帧。" : "播放画面准备中，已记住当前选择。");
     return;
   }
   video.pause();
-  video.currentTime = target / state.stream.fps;
+  const seconds = doc ? previewTimeForFrame(doc, target) : target / state.stream.fps;
+  if (seconds == null) toast("此帧没有可用的播放画面映射，仍可查看码流统计。");
+  else if (video.readyState >= 1) seekForPreview(video, doc, target);
 }
 
 function updateCurrentFrameUi() {
@@ -1852,57 +2039,28 @@ function updateCurrentFrameUi() {
   });
 }
 
-$("#stream-video").addEventListener("timeupdate", (event) => {
-  if (!state.stream.analysis) return;
-  const frame = Math.floor(event.currentTarget.currentTime * state.stream.fps + 0.0001);
-  selectStreamFrame(frame, false);
-});
-$("#stream-video").addEventListener("seeked", (event) => {
-  if (!state.stream.analysis) return;
-  const frame = Math.round(event.currentTarget.currentTime * state.stream.fps);
-  selectStreamFrame(frame, false);
-});
-function followStreamFrame() {
+function updateFromStreamPreview(seconds) {
+  const doc = state.streams.find(item => item.id === state.activeStreamId);
   const video = $("#stream-video");
-  if (state.stream.analysis && !video.paused) selectStreamFrame(Math.floor(video.currentTime * state.stream.fps + .0001), false);
+  if (!doc || state.compareMode || video.readyState < 2 || video.seeking || video.still) return;
+  const frame = frameFromPreviewTime(doc, seconds);
+  if (frame >= 0) selectStreamFrame(frame, false);
+}
+$("#stream-video").addEventListener("timeupdate", event => updateFromStreamPreview(event.currentTarget.currentTime));
+$("#stream-video").addEventListener("seeked", event => updateFromStreamPreview(event.currentTarget.currentTime));
+function followStreamFrame(_now, metadata) {
+  const video = $("#stream-video");
+  if (!video.paused) updateFromStreamPreview(metadata.mediaTime);
   video.requestVideoFrameCallback?.(followStreamFrame);
 }
 $("#stream-video").requestVideoFrameCallback?.(followStreamFrame);
 
-async function prepareProxy(file, kind) {
-  const status = $("#proxy-status");
-  const badge = $("#play-badge");
-  const placeholder = $("#video-placeholder");
-  status.textContent = "正在本地生成 H.264 播放代理…";
-  badge.textContent = "处理中";
-  badge.className = "badge waiting";
-  show(placeholder, true);
-  try {
-    const result = await window.desktop.createProxy(file.path, kind, state.stream.fps);
-    const url = typeof result === "string" ? result : result.url;
-    state.stream.decoder = typeof result === "string" ? "Software Decode" : result.decoder;
-    const video = $("#stream-video");
-    video.src = url;
-    video.load();
-    status.textContent = `${kind.toUpperCase()} | ${state.stream.analysis.width || "—"}×${state.stream.analysis.height || "—"} | ${state.stream.decoder}`;
-    badge.textContent = "可播放";
-    badge.textContent = result.hardware ? "GPU 硬解" : "软件解码";
-    badge.className = `badge ready ${result.hardware ? "hardware" : "software"}`;
-    renderStreamSummary();
-    show(placeholder, false);
-  } catch (error) {
-    status.textContent = "播放代理生成失败";
-    badge.textContent = "仅分析";
-    badge.className = "badge error";
-    placeholder.innerHTML = `<b>逐帧分析仍可使用</b><span>${escapeHtml(error.message)}</span>`;
-    show(placeholder, true);
-  }
-}
-
 function resetPlayback() {
   stopYuv();
   const video = $("#stream-video");
+  releaseFrameStills(video);
   video.pause();
+  video.onloadedmetadata = null;
   video.removeAttribute("src");
   video.load();
   state.stream.analysis = null;
